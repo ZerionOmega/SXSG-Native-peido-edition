@@ -1,0 +1,21 @@
+name: build-libdmhost
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Build libdmhost
+        run: |
+          echo "NDK: $ANDROID_NDK_LATEST_HOME"
+          python3 nxnative/dm/android/build.py --game 01005EA01C0FC000 --ndk "$ANDROID_NDK_LATEST_HOME" --release --adrenotools --out .work/out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libdmhost
+          path: .work/out/
