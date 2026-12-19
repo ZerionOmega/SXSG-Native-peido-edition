@@ -874,6 +874,7 @@ int vk_bc_seed(VkCommandBuffer cb, vkimg_t *d) {
 static int packaged_tex(const tex_t *t);
 static int cpu_content_tex(const tex_t *t, const vkfmt_t *f);
 static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f);
+static int mem_any(const uint8_t *p, uint64_t n);
 static void vk_tex_view_drop_all(vkimg_t *im);
 // Images over the same memory with different descriptions (the storage key differs) are separate Vulkan images: on the Switch a texture sees what another
 // one over its memory rendered, here it does not. They are linked both ways at creation (up to 8 each). The diagnostic below tracks attachment-view requests,
@@ -967,7 +968,21 @@ static vkimg_t *vk_tex_(const tex_t *t) {
             }
             im->pkg_seen = now;
         }
-    } else if (first) vk_tex_prepare(vk_upload_cmd(), im);
+    } else if (first) {
+        vk_tex_prepare(vk_upload_cmd(), im);
+        // [zerodet] the image's first use, and nothing uploads it: a new image starts as zeros (a compressed one is not even cleared), so a texture whose guest memory
+        // already holds data is drawn black. Logged (first 150, then every 500th); a compressed one is also uploaded from its guest memory (DM_VK_ZEROFILL_UPLOAD=0 turns that off)
+        int zcomp = f->compressed || f->dec;
+        if (tmem && t->L.size && !f->depth && !f->stencil && (zcomp || !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) && mem_any(tmem, t->L.size)) {
+            static int zn, zfix = -1;
+            if (zfix < 0) { const char *e = getenv("DM_VK_ZEROFILL_UPLOAD"); zfix = !e || atoi(e) != 0; }
+            if (zn++ < 150 || zn % 500 == 0)
+                VKLOG("[zerodet] present %llu: serial %llu %ux%ux%u nvn format %#x target %d levels %u flags %#x pool flags %#x off %lld size %llu compressed %d%s",
+                      (unsigned long long)g_tex_frame, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, t->d.flags,
+                      t->pool ? (unsigned)t->pool->flags : 0u, (long long)t->off, (unsigned long long)t->L.size, zcomp, zfix && zcomp ? " (uploaded)" : "");
+            if (zfix && zcomp && !im->packaged) { im->pkg_used = g_tex_frame; im->packaged = 1; pkg_upload(im, t, f); }
+        }
+    }
     if (im->is_shadow_btnimg && !im->packaged && im->btnimg_gen != atomic_load(&g_pad_btnimg_gen))
         btnimg_refresh_upload(im, f);
     return im;
