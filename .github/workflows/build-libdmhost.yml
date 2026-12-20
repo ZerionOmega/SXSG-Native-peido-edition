@@ -1,16 +1,62 @@
 name: build-libdmhost
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: commit or tag to build (v1.3.3 = 9040703)
+        default: '9040703'
+      patch:
+        description: apply the zerodet patch (true or false)
+        default: 'true'
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: recursive
+          fetch-depth: 0
+      - name: Select the commit
+        run: |
+          git checkout "${{ inputs.ref }}"
+          git submodule update --init --recursive
+          git log -1 --oneline
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
+      - name: Apply zerodet patch
+        if: ${{ inputs.patch == 'true' }}
+        run: |
+          cat > /tmp/apply_zerodet.py <<'PYEOF'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          a = "static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f);\n"
+          b = "    } else if (first) vk_tex_prepare(vk_upload_cmd(), im);\n"
+          assert s.count(a) == 1, "anchor A not found"
+          assert s.count(b) == 1, "anchor B not found"
+          s = s.replace(a, a + "static int mem_any(const uint8_t *p, uint64_t n);\n")
+          new = '''    } else if (first) {
+                  vk_tex_prepare(vk_upload_cmd(), im);
+                  // [zerodet] the image's first use, and nothing uploads it: a new image starts as zeros (a compressed one is not even cleared), so a texture whose guest memory
+                  // already holds data is drawn black. Logged (first 150, then every 500th); a compressed one is also uploaded from its guest memory (DM_VK_ZEROFILL_UPLOAD=0 turns that off)
+                  int zcomp = f->compressed || f->dec;
+                  if (tmem && t->L.size && !f->depth && !f->stencil && (zcomp || !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) && mem_any(tmem, t->L.size)) {
+                      static int zn, zfix = -1;
+                      if (zfix < 0) { const char *e = getenv("DM_VK_ZEROFILL_UPLOAD"); zfix = !e || atoi(e) != 0; }
+                      if (zn++ < 150 || zn % 500 == 0)
+                          VKLOG("[zerodet] present %llu: serial %llu %ux%ux%u nvn format %#x target %d levels %u flags %#x pool flags %#x off %lld size %llu compressed %d%s",
+                                (unsigned long long)g_tex_frame, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, t->d.flags,
+                                t->pool ? (unsigned)t->pool->flags : 0u, (long long)t->off, (unsigned long long)t->L.size, zcomp, zfix && zcomp ? " (uploaded)" : "");
+                      if (zfix && zcomp && !im->packaged) { im->pkg_used = g_tex_frame; im->packaged = 1; pkg_upload(im, t, f); }
+                  }
+              }
+          '''
+          s = s.replace(b, new)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("zerodet applied")
+          PYEOF
+          python3 /tmp/apply_zerodet.py nxnative/dm/android/gfx_vk_tex.c
       - name: Build libdmhost
         run: |
           echo "NDK: $ANDROID_NDK_LATEST_HOME"
