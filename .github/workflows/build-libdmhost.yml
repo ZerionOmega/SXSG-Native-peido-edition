@@ -108,7 +108,7 @@ jobs:
           s = open(p, encoding='utf-8').read()
           a = "static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {"
           b = "            if (need_btnimg) maybe_swap_shadow_btnimg(im, t, lv, ly, slab, blocks);\n"
-          c = "            im->pkg_seen = now;\n        }\n    } else if (first) {"
+          c = "            im->pkg_seen = now;\n"
           assert s.count(a) == 1, "anchor A"
           assert s.count(b) == 1, "anchor B"
           assert s.count(c) == 1, "anchor C"
@@ -171,6 +171,21 @@ jobs:
           '''
           s = s.replace(a, helper + a)
           s = s.replace(b, "            mipzero_note(im, t, lv, ly, dst, slab);\n" + b)
+          s = s.replace(c, "            if (!im->pkg_sparse && zup_stale(im, t, tmem)) pkg_upload(im, t, f);\n" + c)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("mipzero applied")
+          PYEOF
+          python3 /tmp/apply_mipzero.py nxnative/dm/android/gfx_vk_tex.c
+      - name: Build libdmhost
+        run: |
+          echo "NDK: $ANDROID_NDK_LATEST_HOME"
+          python3 nxnative/dm/android/build.py --game 01005EA01C0FC000 --ndk "$ANDROID_NDK_LATEST_HOME" --release --adrenotools --out .work/out
+      - uses: actions/upload-artifact@v4
+        with:
+          # nome do artefato: libdmhost-patch se algum patch (zerodet, emptydet ou mipzero) foi aplicado, libdmhost-nopatch se nenhum
+          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
+          path: .work/out/
++ b)
           s = s.replace(c, "            if (!im->pkg_sparse && zup_stale(im, t, tmem)) pkg_upload(im, t, f);\n" + c)
           open(p, 'w', encoding='utf-8').write(s)
           print("mipzero applied")
