@@ -10,6 +10,9 @@ on:
         default: 'true'
       emptydet:
         description: apply the emptydet log patch (true or false)
+        default: 'false'
+      mipzero:
+        description: apply the mipzero log patch (true or false)
         default: 'true'
 jobs:
   build:
@@ -96,12 +99,45 @@ jobs:
           print("emptydet applied")
           PYEOF
           python3 /tmp/apply_emptydet.py nxnative/dm/android/gfx_vk_exec_descriptors.inc
+      - name: Apply mipzero patch
+        if: ${{ inputs.mipzero == 'true' }}
+        run: |
+          cat > /tmp/apply_mipzero.py <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          a = "static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {"
+          b = "            if (need_btnimg) maybe_swap_shadow_btnimg(im, t, lv, ly, slab, blocks);\n"
+          assert s.count(a) == 1, "anchor A"
+          assert s.count(b) == 1, "anchor B"
+          helper = '''// [mipzero] logs packaged textures whose level 0 has data but a lower level is all zero (or level 0 itself is all zero). Log only, up to 700 lines.
+          static int mem_any(const uint8_t *p, uint64_t n);
+          static __thread int mz_l0;
+          static void mipzero_note(const vkimg_t *im, const tex_t *t, unsigned lv, unsigned ly, const uint8_t *dst, size_t slab) {
+              static int nlog;
+              if (ly != 0) return;
+              int any = mem_any(dst, slab);
+              if (lv == 0) mz_l0 = any;
+              if (any || nlog >= 700) return;
+              if (lv > 0 && !mz_l0) return;
+              nlog++;
+              VKLOG("[mipzero] serial %llu %ux%ux%u nvn format %#x target %d levels %u layers %u flags %#x pool-off %lld: level %u is ALL ZERO (%zu bytes) while level 0 %s",
+                    (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, im->layers, (unsigned)t->d.flags,
+                    (long long)t->off, lv, slab, lv ? "has data" : "is empty too");
+          }
+          '''
+          s = s.replace(a, helper + a)
+          s = s.replace(b, "            mipzero_note(im, t, lv, ly, dst, slab);\n" + b)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("mipzero applied")
+          PYEOF
+          python3 /tmp/apply_mipzero.py nxnative/dm/android/gfx_vk_tex.c
       - name: Build libdmhost
         run: |
           echo "NDK: $ANDROID_NDK_LATEST_HOME"
           python3 nxnative/dm/android/build.py --game 01005EA01C0FC000 --ndk "$ANDROID_NDK_LATEST_HOME" --release --adrenotools --out .work/out
       - uses: actions/upload-artifact@v4
         with:
-          # nome do artefato: libdmhost-patch se algum patch (zerodet ou emptydet) foi aplicado, libdmhost-nopatch se nenhum
-          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
+          # nome do artefato: libdmhost-patch se algum patch (zerodet, emptydet ou mipzero) foi aplicado, libdmhost-nopatch se nenhum
+          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
           path: .work/out/
