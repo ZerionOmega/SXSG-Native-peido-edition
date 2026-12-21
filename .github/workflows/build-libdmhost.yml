@@ -8,6 +8,9 @@ on:
       patch:
         description: apply the zerodet patch (true or false)
         default: 'true'
+      emptydet:
+        description: apply the emptydet log patch (true or false)
+        default: 'true'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -57,11 +60,48 @@ jobs:
           print("zerodet applied")
           PYEOF
           python3 /tmp/apply_zerodet.py nxnative/dm/android/gfx_vk_tex.c
+      - name: Apply emptydet patch
+        if: ${{ inputs.emptydet == 'true' }}
+        run: |
+          cat > /tmp/apply_emptydet.py <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          a = "static uint64_t g_num_um, g_num_im;"
+          b = "            if (im->packaged) im->pkg_used = g_tex_frame;\n            u |= (im->wseq != 0)"
+          assert s.count(a) == 1, "anchor A"
+          assert s.count(b) == 1, "anchor B"
+          helper = '''// [emptydet] a sampled image that nobody ever wrote: no upload from guest memory, no GPU write. Logged once per image (up to 1500 lines).
+          static void empty_sampled_note(const vkimg_t *im, int st, const dmsv_bind *b) {
+              static const vkimg_t *seen[4096]; static int nlog;
+              if (nlog >= 1500) return;
+              unsigned h = (unsigned)(((uintptr_t)im >> 4) * 2654435761u) & 4095u;
+              for (int i = 0; i < 8; i++) {
+                  unsigned k = (h + (unsigned)i) & 4095u;
+                  if (seen[k] == im) return;
+                  if (!seen[k]) { seen[k] = im; break; }
+                  if (i == 7) return;
+              }
+              nlog++;
+              VKLOG("[emptydet] present %llu: sampled image never written: %ux%u layers %u levels %u nvn format %#x target %d flags %#x pool %#llx off %lld size %lld stage %d shader %016llx binding %u",
+                    (unsigned long long)g_tex_frame, im->w, im->h, im->layers, im->levels, im->nvn_format, im->target, (unsigned)im->flags,
+                    (unsigned long long)im->pool, (long long)im->off, (long long)im->size, st,
+                    (unsigned long long)(st >= 0 && st < 6 && S.sh[st] ? S.sh[st]->key : 0), (unsigned)b->binding);
+          }
+          '''
+          s = s.replace(a, helper + a)
+          c = "            if (im->packaged) im->pkg_used = g_tex_frame;\n            if (!storage && !im->packaged && !im->gpu_w && !im->wseq && !im->lin_mem && !im->pkg_sparse) empty_sampled_note(im, st, b);\n            u |= (im->wseq != 0)"
+          s = s.replace(b, c)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("emptydet applied")
+          PYEOF
+          python3 /tmp/apply_emptydet.py nxnative/dm/android/gfx_vk_exec_descriptors.inc
       - name: Build libdmhost
         run: |
           echo "NDK: $ANDROID_NDK_LATEST_HOME"
           python3 nxnative/dm/android/build.py --game 01005EA01C0FC000 --ndk "$ANDROID_NDK_LATEST_HOME" --release --adrenotools --out .work/out
       - uses: actions/upload-artifact@v4
         with:
-          name: libdmhost
+          # nome do artefato: libdmhost-patch se algum patch (zerodet ou emptydet) foi aplicado, libdmhost-nopatch se nenhum
+          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
           path: .work/out/
