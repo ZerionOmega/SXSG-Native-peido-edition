@@ -14,6 +14,9 @@ on:
       mipzero:
         description: apply the mipzero log patch (true or false)
         default: 'true'
+      hostver:
+        description: host version number (1.1, 1.2, 1.3 ...), goes into VERSION.txt inside the artifact
+        default: '1.1'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -118,7 +121,7 @@ jobs:
           static int mem_any(const uint8_t *p, uint64_t n);
           extern uint64_t g_tex_frame;
           static __thread int mz_l0;
-          typedef struct { const vkimg_t *im; uint64_t next; } zup_t;
+          typedef struct { const vkimg_t *im; uint64_t next; unsigned seen; } zup_t;
           static zup_t g_zup[4096];
           static pthread_mutex_t g_zup_mu = PTHREAD_MUTEX_INITIALIZER;
           static void zup_set(const vkimg_t *im, int zero) {
@@ -126,13 +129,13 @@ jobs:
               unsigned h = (unsigned)(((uintptr_t)im >> 4) * 2654435761u) & 4095u;
               for (int i = 0; i < 16; i++) {
                   zup_t *e = &g_zup[(h + (unsigned)i) & 4095u];
-                  if (e->im == im) { if (!zero) e->im = NULL; else e->next = 0; break; }
-                  if (!e->im && zero) { e->im = im; e->next = 0; break; }
+                  if (e->im == im) { if (!zero) e->im = NULL; else { e->next = 0; e->seen = 0; } break; }
+                  if (!e->im && zero) { e->im = im; e->next = 0; e->seen = 0; break; }
               }
               pthread_mutex_unlock(&g_zup_mu);
           }
           static int zup_stale(const vkimg_t *im, const tex_t *t, const uint8_t *tmem) {
-              static int nlog, nstale; int hit = 0;
+              static int nlog, nstale, nused; int hit = 0, used = 0;
               pthread_mutex_lock(&g_zup_mu);
               unsigned h = (unsigned)(((uintptr_t)im >> 4) * 2654435761u) & 4095u;
               for (int i = 0; i < 16; i++) {
@@ -143,9 +146,13 @@ jobs:
                   pthread_mutex_unlock(&g_zup_mu);
                   if (tmem && mem_any(tmem, t->L.size)) hit = 1;
                   pthread_mutex_lock(&g_zup_mu);
+                  if (!hit && ++e->seen == 3) used = 1;
                   break;
               }
               pthread_mutex_unlock(&g_zup_mu);
+              if (used && nused < 300 && !im->gpu_w && !im->wseq) { nused++;
+                  VKLOG("[zeroused] present %llu: serial %llu %ux%ux%u nvn format %#x target %d levels %u flags %#x pool-off %lld: still ALL ZERO after being sampled 3 times (no GPU write) ",
+                        (unsigned long long)g_tex_frame, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, (unsigned)t->d.flags, (long long)t->off); }
               if (hit) {
                   const char *e = getenv("DM_VK_STALEFIX"); int fix = !e || atoi(e) != 0;
                   nstale++;
@@ -180,6 +187,17 @@ jobs:
         run: |
           echo "NDK: $ANDROID_NDK_LATEST_HOME"
           python3 nxnative/dm/android/build.py --game 01005EA01C0FC000 --ndk "$ANDROID_NDK_LATEST_HOME" --release --adrenotools --out .work/out
+      - name: Write VERSION.txt
+        run: |
+          {
+            echo "versao=${{ inputs.hostver }}"
+            echo "ref=${{ inputs.ref }}"
+            echo "zerodet=${{ inputs.patch }}"
+            echo "emptydet=${{ inputs.emptydet }}"
+            echo "mipzero=${{ inputs.mipzero }}"
+            echo "data=$(date -u +%Y-%m-%dT%H:%MZ)"
+          } > .work/out/VERSION.txt
+          cat .work/out/VERSION.txt
       - uses: actions/upload-artifact@v4
         with:
           # nome do artefato: libdmhost-patch se algum patch (zerodet, emptydet ou mipzero) foi aplicado, libdmhost-nopatch se nenhum
