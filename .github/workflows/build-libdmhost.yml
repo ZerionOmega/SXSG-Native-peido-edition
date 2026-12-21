@@ -185,18 +185,3 @@ jobs:
           # nome do artefato: libdmhost-patch se algum patch (zerodet, emptydet ou mipzero) foi aplicado, libdmhost-nopatch se nenhum
           name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
           path: .work/out/
-+ b)
-          s = s.replace(c, "            if (!im->pkg_sparse && zup_stale(im, t, tmem)) pkg_upload(im, t, f);\n" + c)
-          open(p, 'w', encoding='utf-8').write(s)
-          print("mipzero applied")
-          PYEOF
-          python3 /tmp/apply_mipzero.py nxnative/dm/android/gfx_vk_tex.c
-      - name: Build libdmhost
-        run: |
-          echo "NDK: $ANDROID_NDK_LATEST_HOME"
-          python3 nxnative/dm/android/build.py --game 01005EA01C0FC000 --ndk "$ANDROID_NDK_LATEST_HOME" --release --adrenotools --out .work/out
-      - uses: actions/upload-artifact@v4
-        with:
-          # nome do artefato: libdmhost-patch se algum patch (zerodet, emptydet ou mipzero) foi aplicado, libdmhost-nopatch se nenhum
-          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
-          path: .work/out/
