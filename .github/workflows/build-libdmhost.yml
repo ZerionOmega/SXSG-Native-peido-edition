@@ -15,8 +15,8 @@ on:
         description: apply the mipzero log patch (true or false)
         default: 'true'
       hostver:
-        description: host version number (1.1, 1.2, 1.3 ...), goes into VERSION.txt inside the artifact
-        default: '1.1'
+        description: host version number (1.1, 1.2, 1.3 ...), goes into VERSION.txt and into the log
+        default: '1.2'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -183,6 +183,28 @@ jobs:
           print("mipzero applied")
           PYEOF
           python3 /tmp/apply_mipzero.py nxnative/dm/android/gfx_vk_tex.c
+      - name: Apply hostbanner patch
+        run: |
+          cat > /tmp/apply_hostbanner.py <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          a = 'FILE *f = fopen(path, "r"); char line[1024];\n    if (!f) return;'
+          b = "char *eq = strchr(line, '='); if (!eq) continue; *eq = 0; setenv(line, eq + 1, 0);"
+          assert s.count(a) == 1, "anchor A"
+          assert s.count(b) == 1, "anchor B"
+          banner = ('FILE *f = fopen(path, "r"); char line[1024];\n'
+                    '    LOG("[host] versao ${{ inputs.hostver }} (ref ${{ inputs.ref }}) patches: zerodet=${{ inputs.patch }} emptydet=${{ inputs.emptydet }} mipzero=${{ inputs.mipzero }}");\n'
+                    '    LOG("[env.txt] arquivo: %s (%s)", path, f ? "lido" : "NAO ENCONTRADO");\n'
+                    '    if (!f) return;')
+          item = ("char *eq = strchr(line, '='); if (!eq) continue; *eq = 0;\n"
+                  "        { const char *cur = getenv(line); if (cur) LOG(\"[env.txt] %s=%s -> IGNORADO (ja estava definido como %s)\", line, eq + 1, cur); else LOG(\"[env.txt] %s=%s -> ATIVO\", line, eq + 1); }\n"
+                  "        setenv(line, eq + 1, 0);")
+          s = s.replace(a, banner).replace(b, item)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("hostbanner applied")
+          PYEOF
+          python3 /tmp/apply_hostbanner.py nxnative/dm/android/front_android.c
       - name: Build libdmhost
         run: |
           echo "NDK: $ANDROID_NDK_LATEST_HOME"
