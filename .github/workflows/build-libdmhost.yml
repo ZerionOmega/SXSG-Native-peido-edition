@@ -291,4 +291,33 @@ jobs:
           cat > /tmp/apply_census.py <<'PYEOF'
           import sys
           p = sys.argv[1]
-    
+          new = open(sys.argv[2], encoding='utf-8').read()
+          s = open(p, encoding='utf-8').read()
+          a = "    for (int i = 0; i < g_x_nskipfs; i++) if (S.sh[1] && S.sh[1]->key == g_x_skipfs[i]) return 0;\n"
+          assert s.count(a) == 1, "anchor A"
+          s = s.replace(a, a + new)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("census applied")
+          PYEOF
+          python3 /tmp/apply_census.py nxnative/dm/android/gfx_vk_exec_draws.inc /tmp/census.c.txt
+      - name: Build libdmhost
+        run: |
+          echo "NDK: $ANDROID_NDK_LATEST_HOME"
+          python3 nxnative/dm/android/build.py --game 01005EA01C0FC000 --ndk "$ANDROID_NDK_LATEST_HOME" --release --adrenotools --out .work/out
+      - name: Write VERSION.txt
+        run: |
+          {
+            echo "versao=${{ inputs.hostver }}"
+            echo "ref=${{ inputs.ref }}"
+            echo "zerodet=${{ inputs.patch }}"
+            echo "emptydet=${{ inputs.emptydet }}"
+            echo "mipzero=${{ inputs.mipzero }}"
+            echo "census=${{ inputs.census }}"
+            echo "data=$(date -u +%Y-%m-%dT%H:%MZ)"
+          } > .work/out/VERSION.txt
+          cat .work/out/VERSION.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          # nome do artefato: libdmhost-patch se algum patch (zerodet, emptydet, mipzero ou census) foi aplicado, libdmhost-nopatch se nenhum
+          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true' || inputs.census == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
+          path: .work/out/
