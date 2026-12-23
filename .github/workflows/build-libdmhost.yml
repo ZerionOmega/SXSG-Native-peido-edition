@@ -18,11 +18,11 @@ on:
         description: apply the draw census log patch, which lists every shader pair that draws (true or false)
         default: 'true'
       sparselog:
-        description: mark sparse textures copied as all zeros, list the ones drawn so, and re-copy them (set DM_X_ZEROREFRESH=0 in env.txt to turn the re-copy off) (true or false)
+        description: sparse texture guard (a re-copy of all zeros no longer overwrites what the GPU copied) plus [zerotex] log (set DM_X_SPARSEZEROGUARD=0 in env.txt to turn the guard off)
         default: 'true'
       hostver:
-        description: host version number (1.1, 1.2, 1.3, 1.5, 1.6 ...), goes into VERSION.txt and into the log
-        default: '1.6'
+        description: host version number (1.1, 1.2, 1.3, 1.6, 1.7 ...), goes into VERSION.txt and into the log
+        default: '1.7'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -328,13 +328,15 @@ jobs:
           new = (
           "        { extern uint64_t g_tex_frame; uint64_t nz = 0, words = t->L.size / 8; for (uint64_t q = 0; q < words; q++) { uint64_t w; memcpy(&w, copy + q * 8, 8); nz += w != 0; }   // host 1.6: quantas palavras da copia nao sao zero\n"
           "          int was_zero = im->pkg_zero; im->pkg_zero = nz == 0;   // guarda se esta copia foi toda zero\n"
+          "          { static int sg_on = -1, sg_n; if (sg_on < 0) { const char *e = getenv(\"DM_X_SPARSEZEROGUARD\"); sg_on = !e || atoi(e) != 0; VKLOG(\"[zerotex] guarda contra recopia toda zero: %s\", sg_on ? \"LIGADA\" : \"desligada\"); }   // host 1.7\n"
+          "            if (sg_on && nz == 0 && im->packaged > 1) { sg_n++; if (sg_n <= 60 || sg_n % 500 == 0) VKLOG(\"[zerotex] recopia toda zero ignorada (n %d): serial %llu %ux%u fmt %#x levels %u no present %llu; o que a GPU copiou fica\", sg_n, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, im->levels, (unsigned long long)g_tex_frame); free(copy); return; } }\n"
           "          static int zl_n; if (was_zero && nz && zl_n < 3000) { zl_n++; VKLOG(\"[zerotex] serial %llu %ux%u fmt %#x levels %u: deixou de ser zero no present %llu (palavras nao zero %llu de %llu)\", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, im->levels, (unsigned long long)g_tex_frame, (unsigned long long)nz, (unsigned long long)words); } }\n")
           t = sub(t, a, a + new)                                  # insere depois da copia
           a = "            if (im->pkg_sparse) { if (nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size, im->pkg_vgen, im->pkg_stamp)) pkg_upload(im, t, f); }   // mapped or written since\n"
           new = (
           "            if (im->pkg_sparse) {   // host 1.6: alem de 'mapeada ou escrita desde o upload', recopia a que a ultima copia foi toda zero (no maximo a cada 30 presents por textura e 16 por present)\n"
           "                int zr = 0; static int zr_on = -1; static uint64_t zr_frame, zr_cnt;\n"
-          "                if (zr_on < 0) { const char *e = getenv(\"DM_X_ZEROREFRESH\"); zr_on = !e || atoi(e) != 0; VKLOG(\"[zerotex] recopia de texturas sparse zeradas: %s\", zr_on ? \"LIGADA\" : \"desligada\"); }\n"
+          "                if (zr_on < 0) { const char *e = getenv(\"DM_X_ZEROREFRESH\"); zr_on = e && atoi(e) != 0; /* host 1.7: DESLIGADA por padrao (ligada, ela sobrescrevia com zeros o que a GPU copiou) */ VKLOG(\"[zerotex] recopia de texturas sparse zeradas: %s\", zr_on ? \"LIGADA\" : \"desligada\"); }\n"
           "                if (zr_on && im->pkg_zero && g_tex_frame >= im->pkg_zchk + 30) { if (zr_frame != g_tex_frame) { zr_frame = g_tex_frame; zr_cnt = 0; } if (zr_cnt < 16) { zr_cnt++; zr = 1; im->pkg_zchk = g_tex_frame; } }\n"
           "                if (zr || nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size, im->pkg_vgen, im->pkg_stamp)) pkg_upload(im, t, f);\n"
           "            }   // mapped or written since\n")
