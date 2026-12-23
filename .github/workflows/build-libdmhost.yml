@@ -18,8 +18,8 @@ on:
         description: apply the draw census log patch, which lists every shader pair that draws (true or false)
         default: 'true'
       hostver:
-        description: host version number (1.1, 1.2, 1.3 ...), goes into VERSION.txt and into the log
-        default: '1.3'
+        description: host version number (1.1, 1.2, 1.3, 1.4 ...), goes into VERSION.txt and into the log
+        default: '1.4'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -259,57 +259,36 @@ jobs:
         if: ${{ inputs.census == 'true' }}
         run: |
           cat > /tmp/census.c.txt <<'CEOF'
-              {   // censo (host 1.3): quais pares de shader (vertex, fragment) desenham e quantos draws cada um faz, por bloco de 600 presents; uma linha por par, o mais usado primeiro
-                  static uint64_t c_vs[256], c_fs[256]; static uint32_t c_n[256], c_w[256], c_h[256]; static int c_cnt, c_lost; static uint64_t c_blk = ~0ull, c_ndraw;
-                  uint64_t blk = (uint64_t)g_tex_frame / 600;
+              {   // censo (host 1.4): quais pares de shader (vertex, fragment) desenham, quantos draws cada um faz e quantos deles NAO tem nenhuma textura de material de verdade (2D com mipmaps) ligada, por bloco de 300 presents; uma linha por par, o mais usado primeiro
+                  static uint64_t c_vs[256], c_fs[256]; static uint32_t c_n[256], c_w[256], c_h[256], c_ph[256]; static int c_cnt, c_lost; static uint64_t c_blk = ~0ull, c_ndraw;
+                  uint64_t blk = (uint64_t)g_tex_frame / 300;
                   if (blk != c_blk) {
                       if (c_blk != ~0ull && c_cnt) {
-                          VKLOG("[census] presents %llu a %llu: %d pares de shader, %llu draws%s", (unsigned long long)(c_blk * 600), (unsigned long long)(c_blk * 600 + 599), c_cnt, (unsigned long long)c_ndraw, c_lost ? " (tabela cheia: alguns pares nao foram contados)" : "");
+                          VKLOG("[census] presents %llu a %llu: %d pares de shader, %llu draws%s", (unsigned long long)(c_blk * 300), (unsigned long long)(c_blk * 300 + 299), c_cnt, (unsigned long long)c_ndraw, c_lost ? " (tabela cheia: alguns pares nao foram contados)" : "");
                           for (int shown = 0; shown < 60; shown++) {
                               int b = -1; for (int i = 0; i < c_cnt; i++) if (c_n[i] && (b < 0 || c_n[i] > c_n[b])) b = i;
                               if (b < 0) break;
-                              VKLOG("[census]   vs %016llx fs %016llx draws %u (alvo %ux%u)", (unsigned long long)c_vs[b], (unsigned long long)c_fs[b], c_n[b], c_w[b], c_h[b]); c_n[b] = 0;
+                              VKLOG("[census]   vs %016llx fs %016llx draws %u sem_textura_real %u (alvo %ux%u)", (unsigned long long)c_vs[b], (unsigned long long)c_fs[b], c_n[b], c_ph[b], c_w[b], c_h[b]); c_n[b] = 0;
                           }
                       }
                       c_cnt = 0; c_lost = 0; c_ndraw = 0; c_blk = blk;
                   }
                   uint64_t c_kv = S.sh[0]->key, c_kf = S.sh[1] ? S.sh[1]->key : 0; int c_i;
                   for (c_i = 0; c_i < c_cnt; c_i++) if (c_vs[c_i] == c_kv && c_fs[c_i] == c_kf) break;
-                  if (c_i == c_cnt) { if (c_cnt < 256) { c_vs[c_i] = c_kv; c_fs[c_i] = c_kf; c_n[c_i] = 0; c_w[c_i] = S.pass_w; c_h[c_i] = S.pass_h; c_cnt++; } else { c_lost++; c_i = -1; } }
-                  if (c_i >= 0) c_n[c_i]++;
+                  if (c_i == c_cnt) { if (c_cnt < 256) { c_vs[c_i] = c_kv; c_fs[c_i] = c_kf; c_n[c_i] = 0; c_ph[c_i] = 0; c_w[c_i] = S.pass_w; c_h[c_i] = S.pass_h; c_cnt++; } else { c_lost++; c_i = -1; } }
+                  if (c_i >= 0) {
+                      int c_real = 0;   // existe alguma textura 2D com mais de 1 nivel de mipmap ligada no fragment shader (slots 0 a 31)?
+                      for (int c_slot = 0; c_slot < 32 && !c_real; c_slot++) {
+                          uint64_t c_h2 = vk_tex_slot_handle(S.tex[1], S.img[1], (unsigned)c_slot); if (!c_h2) continue;
+                          int c_tid = (int)(c_h2 & 0xfffff); const view_t *c_v = NULL; const tex_t *c_t = NULL;
+                          if (c_tid && vk_tex_by_id(c_tid, &c_v, &c_t) && c_t && c_t->d.levels > 1 && c_t->d.target == 1) c_real = 1;
+                      }
+                      c_n[c_i]++; if (!c_real) c_ph[c_i]++;
+                  }
                   c_ndraw++;
               }
           CEOF
           cat > /tmp/apply_census.py <<'PYEOF'
           import sys
           p = sys.argv[1]
-          new = open(sys.argv[2], encoding='utf-8').read()
-          s = open(p, encoding='utf-8').read()
-          a = "    for (int i = 0; i < g_x_nskipfs; i++) if (S.sh[1] && S.sh[1]->key == g_x_skipfs[i]) return 0;\n"
-          assert s.count(a) == 1, "anchor A"
-          s = s.replace(a, a + new)
-          open(p, 'w', encoding='utf-8').write(s)
-          print("census applied")
-          PYEOF
-          python3 /tmp/apply_census.py nxnative/dm/android/gfx_vk_exec_draws.inc /tmp/census.c.txt
-      - name: Build libdmhost
-        run: |
-          echo "NDK: $ANDROID_NDK_LATEST_HOME"
-          python3 nxnative/dm/android/build.py --game 01005EA01C0FC000 --ndk "$ANDROID_NDK_LATEST_HOME" --release --adrenotools --out .work/out
-      - name: Write VERSION.txt
-        run: |
-          {
-            echo "versao=${{ inputs.hostver }}"
-            echo "ref=${{ inputs.ref }}"
-            echo "zerodet=${{ inputs.patch }}"
-            echo "emptydet=${{ inputs.emptydet }}"
-            echo "mipzero=${{ inputs.mipzero }}"
-            echo "census=${{ inputs.census }}"
-            echo "data=$(date -u +%Y-%m-%dT%H:%MZ)"
-          } > .work/out/VERSION.txt
-          cat .work/out/VERSION.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          # nome do artefato: libdmhost-patch se algum patch (zerodet, emptydet, mipzero ou census) foi aplicado, libdmhost-nopatch se nenhum
-          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true' || inputs.census == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
-          path: .work/out/
+    
