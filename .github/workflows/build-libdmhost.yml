@@ -18,11 +18,11 @@ on:
         description: apply the draw census log patch, which lists every shader pair that draws (true or false)
         default: 'true'
       sparselog:
-        description: log every sparse texture upload with how many bytes were non-zero (true or false)
+        description: mark sparse textures copied as all zeros, list the ones drawn so, and re-copy them (set DM_X_ZEROREFRESH=0 in env.txt to turn the re-copy off) (true or false)
         default: 'true'
       hostver:
-        description: host version number (1.1, 1.2, 1.3, 1.4, 1.5 ...), goes into VERSION.txt and into the log
-        default: '1.5'
+        description: host version number (1.1, 1.2, 1.3, 1.5, 1.6 ...), goes into VERSION.txt and into the log
+        default: '1.6'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -307,20 +307,65 @@ jobs:
         if: ${{ inputs.sparselog == 'true' }}
         run: |
           cat > /tmp/apply_sparselog.py <<'PYEOF'
-          import sys
-          p = sys.argv[1]
-          s = open(p, encoding='utf-8').read()
+          # host 1.6: texturas sparse copiadas so com zeros: marca, lista as desenhadas e recopia de tempos em tempos
+          import sys                                              # argv[1] = pasta nxnative/dm/android
+          d = sys.argv[1]                                         # pasta dos arquivos
+          def rd(n): return open(d + "/" + n, encoding="utf-8").read()   # le um arquivo
+          def wr(n, s): open(d + "/" + n, "w", encoding="utf-8").write(s)   # grava um arquivo
+          def sub(s, a, b, n=1):                                  # troca o trecho a por b, exigindo que exista n vezes
+              assert s.count(a) == n, "ancora: " + a[:50]         # confere que a ancora existe
+              return s.replace(a, b)                              # faz a troca
+          # A) campos novos no vkimg_t
+          h = rd("gfx_vk.h")                                      # cabecalho
+          a = "    uint64_t pkg_vgen; int pkg_sparse;"             # inicio da linha que ja existe
+          i = h.index(a); j = h.index("\n", i) + 1                # fim dessa linha
+          assert h.count(a) == 1                                  # so uma vez
+          h = h[:j] + "    uint8_t pkg_zero; uint64_t pkg_zchk;   // host 1.6: a ultima copia desta textura sparse foi toda zero; o present da ultima recopia tentada\n" + h[j:]
+          wr("gfx_vk.h", h)
+          # B) marca zero no upload e recopia no lookup
+          t = rd("gfx_vk_tex.c")                                  # codigo das texturas
           a = "uint64_t miss = nvn_sparse_copy(t->pool, copy, (uint64_t)(uintptr_t)tmem, t->L.size); mem = copy;\n"
-          assert s.count(a) == 1, "anchor sparselog"
           new = (
-          "        { static int sl_n; extern uint64_t g_tex_frame;   // host 1.5: quantos bytes do que foi copiado para a GPU nao sao zero (so texturas com mipmaps ou com paginas nao mapeadas)\n"
-          "          if (sl_n < 4000 && (im->levels > 1 || miss)) { sl_n++; uint64_t nz = 0, words = t->L.size / 8; for (uint64_t q = 0; q < words; q++) { uint64_t w; memcpy(&w, copy + q * 8, 8); nz += w != 0; }\n"
-          "            VKLOG(\"[sparselog] present %llu serial %llu %ux%u fmt %#x levels %u tam %#llx: palavras nao zero %llu de %llu, nao mapeados %#llx, upload numero %d\", (unsigned long long)g_tex_frame, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, im->levels, (unsigned long long)t->L.size, (unsigned long long)nz, (unsigned long long)words, (unsigned long long)miss, (int)im->packaged); } }\n")
-          s = s.replace(a, a + new)
-          open(p, 'w', encoding='utf-8').write(s)
-          print("sparselog applied")
+          "        { extern uint64_t g_tex_frame; uint64_t nz = 0, words = t->L.size / 8; for (uint64_t q = 0; q < words; q++) { uint64_t w; memcpy(&w, copy + q * 8, 8); nz += w != 0; }   // host 1.6: quantas palavras da copia nao sao zero\n"
+          "          int was_zero = im->pkg_zero; im->pkg_zero = nz == 0;   // guarda se esta copia foi toda zero\n"
+          "          static int zl_n; if (was_zero && nz && zl_n < 3000) { zl_n++; VKLOG(\"[zerotex] serial %llu %ux%u fmt %#x levels %u: deixou de ser zero no present %llu (palavras nao zero %llu de %llu)\", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, im->levels, (unsigned long long)g_tex_frame, (unsigned long long)nz, (unsigned long long)words); } }\n")
+          t = sub(t, a, a + new)                                  # insere depois da copia
+          a = "            if (im->pkg_sparse) { if (nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size, im->pkg_vgen, im->pkg_stamp)) pkg_upload(im, t, f); }   // mapped or written since\n"
+          new = (
+          "            if (im->pkg_sparse) {   // host 1.6: alem de 'mapeada ou escrita desde o upload', recopia a que a ultima copia foi toda zero (no maximo a cada 30 presents por textura e 16 por present)\n"
+          "                int zr = 0; static int zr_on = -1; static uint64_t zr_frame, zr_cnt;\n"
+          "                if (zr_on < 0) { const char *e = getenv(\"DM_X_ZEROREFRESH\"); zr_on = !e || atoi(e) != 0; VKLOG(\"[zerotex] recopia de texturas sparse zeradas: %s\", zr_on ? \"LIGADA\" : \"desligada\"); }\n"
+          "                if (zr_on && im->pkg_zero && g_tex_frame >= im->pkg_zchk + 30) { if (zr_frame != g_tex_frame) { zr_frame = g_tex_frame; zr_cnt = 0; } if (zr_cnt < 16) { zr_cnt++; zr = 1; im->pkg_zchk = g_tex_frame; } }\n"
+          "                if (zr || nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size, im->pkg_vgen, im->pkg_stamp)) pkg_upload(im, t, f);\n"
+          "            }   // mapped or written since\n")
+          t = sub(t, a, new)                                      # troca a linha original
+          a = "uint64_t g_tex_frame;\n"
+          fn = (
+          "// host 1.6: texturas sparse desenhadas com a ultima copia toda zero, por bloco de 600 presents\n"
+          "void vk_zt_note(const tex_t *t, const vkimg_t *im) {\n"
+          "    static uint64_t zb = ~0ull, zs[48]; static uint32_t zn[48], zw[48], zh[48], zf[48], zl[48]; static int zc;   // tabela do bloco\n"
+          "    uint64_t blk = g_tex_frame / 600;                   // bloco atual\n"
+          "    if (blk != zb) {                                    // mudou de bloco: escreve o do bloco anterior\n"
+          "        if (zb != ~0ull && zc) { VKLOG(\"[zerotex] presents %llu a %llu: %d texturas desenhadas com a ultima copia toda zero\", (unsigned long long)(zb * 600), (unsigned long long)(zb * 600 + 599), zc);\n"
+          "            for (int q = 0; q < zc; q++) VKLOG(\"[zerotex]   serial %llu %ux%u fmt %#x levels %u binds %u\", (unsigned long long)zs[q], zw[q], zh[q], zf[q], zl[q], zn[q]); }\n"
+          "        zc = 0; zb = blk;                               // comeca tabela nova\n"
+          "    }\n"
+          "    int q; for (q = 0; q < zc; q++) if (zs[q] == t->serial) break;   // ja esta na tabela?\n"
+          "    if (q == zc && zc < 48) { zs[zc] = t->serial; zn[zc] = 0; zw[zc] = t->d.width; zh[zc] = t->d.height; zf[zc] = t->d.format; zl[zc] = im->levels; zc++; }\n"
+          "    if (q < zc) zn[q]++;                                // conta o bind\n"
+          "}\n")
+          t = sub(t, a, a + fn)                                   # logo depois da definicao de g_tex_frame
+          wr("gfx_vk_tex.c", t)
+          # C) chama a nota no bind (so no caminho que tem a textura em maos: o segundo)
+          x = rd("gfx_vk_exec_descriptors.inc")
+          a = "            im->used = g_tex_frame; im->last_use = fence;\n            if (im->packaged) im->pkg_used = g_tex_frame;\n"
+          assert x.count(a) == 2, "ancora bind"
+          k = x.index(a, x.index(a) + 1) + len("            im->used = g_tex_frame; im->last_use = fence;\n")   # depois da 2a ocorrencia
+          x = x[:k] + "            if (im->pkg_zero) { void vk_zt_note(const tex_t *, const vkimg_t *); vk_zt_note(t, im); }   // host 1.6\n" + x[k:]
+          wr("gfx_vk_exec_descriptors.inc", x)
+          print("sparselog 1.6 aplicado")
           PYEOF
-          python3 /tmp/apply_sparselog.py nxnative/dm/android/gfx_vk_tex.c
+          python3 /tmp/apply_sparselog.py nxnative/dm/android
       - name: Build libdmhost
         run: |
           echo "NDK: $ANDROID_NDK_LATEST_HOME"
