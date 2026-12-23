@@ -17,9 +17,12 @@ on:
       census:
         description: apply the draw census log patch, which lists every shader pair that draws (true or false)
         default: 'true'
+      sparselog:
+        description: log every sparse texture upload with how many bytes were non-zero (true or false)
+        default: 'true'
       hostver:
-        description: host version number (1.1, 1.2, 1.3, 1.4 ...), goes into VERSION.txt and into the log
-        default: '1.4'
+        description: host version number (1.1, 1.2, 1.3, 1.4, 1.5 ...), goes into VERSION.txt and into the log
+        default: '1.5'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -300,6 +303,24 @@ jobs:
           print("census applied")
           PYEOF
           python3 /tmp/apply_census.py nxnative/dm/android/gfx_vk_exec_draws.inc /tmp/census.c.txt
+      - name: Apply sparselog patch
+        if: ${{ inputs.sparselog == 'true' }}
+        run: |
+          cat > /tmp/apply_sparselog.py <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          a = "uint64_t miss = nvn_sparse_copy(t->pool, copy, (uint64_t)(uintptr_t)tmem, t->L.size); mem = copy;\n"
+          assert s.count(a) == 1, "anchor sparselog"
+          new = (
+          "        { static int sl_n; extern uint64_t g_tex_frame;   // host 1.5: quantos bytes do que foi copiado para a GPU nao sao zero (so texturas com mipmaps ou com paginas nao mapeadas)\n"
+          "          if (sl_n < 4000 && (im->levels > 1 || miss)) { sl_n++; uint64_t nz = 0, words = t->L.size / 8; for (uint64_t q = 0; q < words; q++) { uint64_t w; memcpy(&w, copy + q * 8, 8); nz += w != 0; }\n"
+          "            VKLOG(\"[sparselog] present %llu serial %llu %ux%u fmt %#x levels %u tam %#llx: palavras nao zero %llu de %llu, nao mapeados %#llx, upload numero %d\", (unsigned long long)g_tex_frame, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, im->levels, (unsigned long long)t->L.size, (unsigned long long)nz, (unsigned long long)words, (unsigned long long)miss, (int)im->packaged); } }\n")
+          s = s.replace(a, a + new)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("sparselog applied")
+          PYEOF
+          python3 /tmp/apply_sparselog.py nxnative/dm/android/gfx_vk_tex.c
       - name: Build libdmhost
         run: |
           echo "NDK: $ANDROID_NDK_LATEST_HOME"
@@ -313,11 +334,12 @@ jobs:
             echo "emptydet=${{ inputs.emptydet }}"
             echo "mipzero=${{ inputs.mipzero }}"
             echo "census=${{ inputs.census }}"
+            echo "sparselog=${{ inputs.sparselog }}"
             echo "data=$(date -u +%Y-%m-%dT%H:%MZ)"
           } > .work/out/VERSION.txt
           cat .work/out/VERSION.txt
       - uses: actions/upload-artifact@v4
         with:
           # nome do artefato: libdmhost-patch se algum patch (zerodet, emptydet, mipzero ou census) foi aplicado, libdmhost-nopatch se nenhum
-          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true' || inputs.census == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
+          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true' || inputs.census == 'true' || inputs.sparselog == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
           path: .work/out/
