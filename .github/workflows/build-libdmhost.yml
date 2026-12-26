@@ -24,11 +24,11 @@ on:
         description: notification shade, volume and screenshots no longer pause the game (only leaving the app does); DM_X_KEEP_FOCUS=0 in env.txt turns it off (true or false)
         default: 'true'
       ui:
-        description: launcher screens, native mode (use your own extracted folder in place), save zips and game folder visible in the Files app; patches the C code and builds classes.dex (true or false)
+        description: launcher screens, native mode (use your own extracted folder in place), save zips, immersive mode and game folder visible in the Files app; patches the C code and builds classes.dex (true or false)
         default: 'true'
       hostver:
-        description: host version number (2.1, 2.2, 2.3 ...), goes into VERSION.txt and into the log
-        default: '2.2'
+        description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
+        default: '2.3'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -169,6 +169,126 @@ jobs:
                         (unsigned long long)g_tex_frame, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, (unsigned)t->d.flags, (long long)t->off); }
               if (hit) {
                   const char *e = getenv("DM_VK_STALEFIX"); int fix = !e || atoi(e) != 0;
+                  nstale++;
+                  if (nlog < 300) { nlog++;
+                      VKLOG("[stalezero] present %llu: serial %llu %ux%ux%u nvn format %#x target %d levels %u flags %#x pool-off %lld: uploaded as zeros, memory now has data, never uploaded again (%d so far) -> %s",
+                            (unsigned long long)g_tex_frame, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, (unsigned)t->d.flags,
+                            (long long)t->off, nstale, fix ? "uploading again" : "left as is"); }
+                  return fix;
+              }
+              return 0;
+          }
+          static void mipzero_note(const vkimg_t *im, const tex_t *t, unsigned lv, unsigned ly, const uint8_t *dst, size_t slab) {
+              static int nlog;
+              if (ly != 0) return;
+              int any = mem_any(dst, slab);
+              if (lv == 0) { mz_l0 = any; zup_set(im, !any); }
+              if (any || lv == 0 || !mz_l0 || nlog >= 300) return;
+              nlog++;
+              VKLOG("[mipzero] serial %llu %ux%ux%u nvn format %#x target %d levels %u layers %u flags %#x pool-off %lld: level %u is ALL ZERO (%zu bytes) while level 0 has data",
+                    (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, im->layers, (unsigned)t->d.flags,
+                    (long long)t->off, lv, slab);
+          }
+          '''
+          s = s.replace(a, helper + a)
+          s = s.replace(b, "            mipzero_note(im, t, lv, ly, dst, slab);\n" + b)
+          s = s.replace(c, "            if (!im->pkg_sparse && zup_stale(im, t, tmem)) pkg_upload(im, t, f);\n" + c)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("mipzero applied")
+          PYEOF
+          python3 /tmp/apply_mipzero.py nxnative/dm/android/gfx_vk_tex.c
+      - name: Apply envfix patch (env.txt reader, version banner)
+        run: |
+          cat > /tmp/envfix.c.txt <<'CEOF'
+          static int env_hex16_ok(const char *a, size_t n) { if (n != 16) return 0; for (size_t i = 0; i < n; i++) { char c = a[i]; if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0; } return 1; }
+          static void env_list_check(const char *key, const char *val, int max) {   // listas de chaves de shader (SKIPFS, SKIPVS): conta, acha repetidas e fora do formato (sinal de texto antigo misturado)
+              const char *tk[256]; size_t tl[256]; int n = 0, bad = 0, rep = 0; const char *q = val;
+              while (*q && n < 256) { const char *c = strchr(q, ','); size_t l = c ? (size_t)(c - q) : strlen(q); tk[n] = q; tl[n] = l; n++; q = c ? c + 1 : q + l; }
+              for (int i = 0; i < n; i++) { if (!env_hex16_ok(tk[i], tl[i])) bad++; for (int j = 0; j < i; j++) if (tl[j] == tl[i] && !strncasecmp(tk[j], tk[i], tl[i])) { rep++; break; } }
+              LOG("[env.txt]   lista %s: %d chaves (%d repetidas, %d fora do formato de 16 digitos)%s", key, n, rep, bad, n > max ? " -> o jogo so usa as primeiras" : "");
+              if (n > max) LOG("[env.txt]   AVISO: %s tem %d chaves e so as %d primeiras valem (%d a mais: texto antigo misturado?)", key, n, max, n - max);
+          }
+          static void env_file(const char *path) {   // KEY=VALUE por linha (# comentario). Host 1.3: le o arquivo todo, para no marcador #FIM (o que vem depois e ignorado), e avisa de sobras, repetidas e listas estranhas
+              LOG("[host] versao __HOSTVER__ (ref __REF__) patches: zerodet=__ZERODET__ emptydet=__EMPTYDET__ mipzero=__MIPZERO__ census=__CENSUS__");
+              FILE *f = fopen(path, "rb");
+              LOG("[env.txt] arquivo: %s (%s)", path, f ? "lido" : "NAO ENCONTRADO");
+              if (!f) return;
+              enum { ENV_MAX = 65536 };
+              char *buf = (char *)malloc(ENV_MAX + 1); if (!buf) { fclose(f); return; }
+              size_t total = fread(buf, 1, ENV_MAX, f); buf[total] = 0; fclose(f);
+              LOG("[env.txt] tamanho do arquivo: %zu bytes", total);
+              int ln = 0, ativos = 0, ignor = 0, fim = 0; char *p = buf;
+              while (*p) {
+                  char *nl = strchr(p, '\n'); size_t len = nl ? (size_t)(nl - p) : strlen(p);
+                  char line[2048]; size_t cp = len < sizeof line - 1 ? len : sizeof line - 1; memcpy(line, p, cp); line[cp] = 0;
+                  p += len + (nl ? 1 : 0); ln++;
+                  char *e = line + strlen(line); while (e > line && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+                  char *s = line; while (*s == ' ' || *s == '\t') s++;
+                  if (!*s) continue;
+                  if (*s == '#') {
+                      if (!strncasecmp(s, "#FIM", 4)) { fim = ln; break; }
+                      continue;
+                  }
+                  char *eq = strchr(s, '=');
+                  if (!eq) { LOG("[env.txt] linha %d IGNORADA (sem '=': sobra de texto antigo?): %.70s", ln, s); ignor++; continue; }
+                  *eq = 0; char *k = s; char *ke = eq; while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = 0;
+                  int okname = *k != 0; for (char *c = k; *c; c++) if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_')) okname = 0;
+                  if (!okname) { LOG("[env.txt] linha %d IGNORADA (nome invalido: sobra de texto antigo?): %.70s", ln, s); ignor++; continue; }
+                  const char *v = eq + 1; while (*v == ' ' || *v == '\t') v++;
+                  { const char *cur = getenv(k); if (cur) { LOG("[env.txt] %s=%s -> IGNORADO (ja estava definido como %s: linha repetida ou definida antes)", k, v, cur); ignor++; continue; } }
+                  LOG("[env.txt] %s=%s -> ATIVO", k, v); ativos++;
+                  if (!strcmp(k, "DM_VK_X_SKIPFS")) env_list_check(k, v, 16);
+                  else if (!strcmp(k, "DM_VK_X_SKIPVS")) env_list_check(k, v, 8);
+                  setenv(k, v, 0);
+              }
+              if (fim) { size_t resto = strlen(p); LOG("[env.txt] marcador #FIM na linha %d: o resto do arquivo (%zu bytes) foi IGNORADO", fim, resto); }
+              else LOG("[env.txt] aviso: o arquivo nao tem a linha #FIM no fim; se o editor deixar texto antigo no final, ele pode ser lido junto");
+              LOG("[env.txt] resumo: %d linhas lidas, %d ativas, %d ignoradas", ln, ativos, ignor);
+              free(buf);
+          }
+          CEOF
+          cat > /tmp/apply_envfix.py <<'PYEOF'
+          import sys
+          # uso: apply_envfix.py front_android.c hostver ref zerodet emptydet mipzero census  (o texto novo da funcao vem de envfix.c.txt ao lado)
+          p, hostver, ref, zd, ed, mz, ce = sys.argv[1:8]
+          new = open(sys.argv[8], encoding='utf-8').read()
+          for k, v in (('__HOSTVER__', hostver), ('__REF__', ref), ('__ZERODET__', zd), ('__EMPTYDET__', ed), ('__MIPZERO__', mz), ('__CENSUS__', ce)):
+              new = new.replace(k, v)
+          s = open(p, encoding='utf-8').read()
+          a = 'static void env_file(const char *path) {   // KEY=VALUE per line (# comments): switches without rebuilding, as the iOS app\'s Documents/env.txt\n'
+          b = '// ---- a RomFS outside the app\'s files folder (env.txt\'s DM_ROMFS'
+          assert s.count(a) == 1, "anchor A"
+          assert s.count(b) == 1, "anchor B"
+          i = s.index(a); j = s.index(b)
+          assert 0 < j - i < 1500, "env_file size unexpected"
+          s = s[:i] + new + s[j:]
+          open(p, 'w', encoding='utf-8').write(s)
+          print("envfix applied")
+          PYEOF
+          python3 /tmp/apply_envfix.py nxnative/dm/android/front_android.c "${{ inputs.hostver }}" "${{ inputs.ref }}" "${{ inputs.patch }}" "${{ inputs.emptydet }}" "${{ inputs.mipzero }}" "${{ inputs.census }}" /tmp/envfix.c.txt
+      - name: Apply census patch
+        if: ${{ inputs.census == 'true' }}
+        run: |
+          cat > /tmp/census.c.txt <<'CEOF'
+              {   // censo (host 1.4): quais pares de shader (vertex, fragment) desenham, quantos draws cada um faz e quantos deles NAO tem nenhuma textura de material de verdade (2D com mipmaps) ligada, por bloco de 300 presents; uma linha por par, o mais usado primeiro
+                  static uint64_t c_vs[256], c_fs[256]; static uint32_t c_n[256], c_w[256], c_h[256], c_ph[256]; static int c_cnt, c_lost; static uint64_t c_blk = ~0ull, c_ndraw;
+                  uint64_t blk = (uint64_t)g_tex_frame / 300;
+                  if (blk != c_blk) {
+                      if (c_blk != ~0ull && c_cnt) {
+                          VKLOG("[census] presents %llu a %llu: %d pares de shader, %llu draws%s", (unsigned long long)(c_blk * 300), (unsigned long long)(c_blk * 300 + 299), c_cnt, (unsigned long long)c_ndraw, c_lost ? " (tabela cheia: alguns pares nao foram contados)" : "");
+                          for (int shown = 0; shown < 60; shown++) {
+                              int b = -1; for (int i = 0; i < c_cnt; i++) if (c_n[i] && (b < 0 || c_n[i] > c_n[b])) b = i;
+                              if (b < 0) break;
+                              VKLOG("[census]   vs %016llx fs %016llx draws %u sem_textura_real %u (alvo %ux%u)", (unsigned long long)c_vs[b], (unsigned long long)c_fs[b], c_n[b], c_ph[b], c_w[b], c_h[b]); c_n[b] = 0;
+                          }
+                      }
+                      c_cnt = 0; c_lost = 0; c_ndraw = 0; c_blk = blk;
+                  }
+                  uint64_t c_kv = S.sh[0]->key, c_kf = S.sh[1] ? S.sh[1]->key : 0; int c_i;
+                  for (c_i = 0; c_i < c_cnt; c_i++) if (c_vs[c_i] == c_kv && c_fs[c_i] == c_kf) break;
+                  if (c_i == c_cnt) { if (c_cnt < 256) { c_vs[c_i] = c_kv; c_fs[c_i] = c_kf; c_n[c_i] = 0; c_ph[c_i] = 0; c_w[c_i] = S.pass_w; c_h[c_i] = S.pass_h; c_cnt++; } else { c_lost++; c_i = -1; } }
+                  if (c_i >= 0) {
+                      int c_real = 0;   // exist("DM_VK_STALEFIX"); int fix = !e || atoi(e) != 0;
                   nstale++;
                   if (nlog < 300) { nlog++;
                       VKLOG("[stalezero] present %llu: serial %llu %ux%ux%u nvn format %#x target %d levels %u flags %#x pool-off %lld: uploaded as zeros, memory now has data, never uploaded again (%d so far) -> %s",
