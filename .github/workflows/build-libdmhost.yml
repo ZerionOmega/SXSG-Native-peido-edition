@@ -3,8 +3,8 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: commit or tag to build (v1.3.3 = 9040703)
-        default: '9040703'
+        description: commit or tag to build (v1.3.3 = 9040703, v1.3.4 = official release with its own black texture fix)
+        default: 'v1.3.4'
       patch:
         description: apply the zerodet patch (true or false)
         default: 'false'
@@ -16,13 +16,19 @@ on:
         default: 'false'
       census:
         description: apply the draw census log patch, which lists every shader pair that draws (true or false)
-        default: 'true'
+        default: 'false'
       sparselog:
-        description: sparse texture guard (a re-copy of all zeros no longer overwrites what the GPU copied) plus [zerotex] log (set DM_X_SPARSEZEROGUARD=0 in env.txt to turn the guard off)
+        description: OLD sparse guard, only for ref 9040703 (v1.3.4 already has its own fix, leave false there)
+        default: 'false'
+      focusfix:
+        description: notification shade, volume and screenshots no longer pause the game (only leaving the app does); DM_X_KEEP_FOCUS=0 in env.txt turns it off (true or false)
+        default: 'true'
+      ui:
+        description: new launcher look (blurred background, red panel, port-style buttons) and game folder visible in the Files app; builds classes.dex (true or false)
         default: 'true'
       hostver:
-        description: host version number (1.1, 1.2, 1.3, 1.6, 1.7 ...), goes into VERSION.txt and into the log
-        default: '1.7'
+        description: host version number (1.9, 2.0, 2.1 ...), goes into VERSION.txt and into the log
+        default: '2.0'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -32,6 +38,8 @@ jobs:
           fetch-depth: 0
       - name: Select the commit
         run: |
+          git remote add upstream https://github.com/SFEZSergey/SXSG-Native.git || true
+          git fetch upstream --tags
           git checkout "${{ inputs.ref }}"
           git submodule update --init --recursive
           git log -1 --oneline
@@ -303,6 +311,29 @@ jobs:
           print("census applied")
           PYEOF
           python3 /tmp/apply_census.py nxnative/dm/android/gfx_vk_exec_draws.inc /tmp/census.c.txt
+      - name: Apply focusfix patch
+        if: ${{ inputs.focusfix == 'true' }}
+        run: |
+          cat > /tmp/apply_focusfix.py <<'PYEOF'
+          # host 1.9: perder o foco da janela (aba de notificacoes, volume, captura de tela) nao avisa mais o jogo "OutOfFocus" enquanto o app continua na frente
+          import sys                                                        # argv[1] = caminho do front_android.c
+          p = sys.argv[1]                                                   # arquivo que vai ser editado
+          s = open(p, encoding="utf-8").read()                              # le o arquivo inteiro
+          a = "static void on_window_focus(ANativeActivity *a, int focused) { if (focused) front_apply_display_mode_ui(a, atomic_load(&g_want_display_hz)); if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2); }"   # a funcao original, linha unica
+          assert s.count(a) == 1, "ancora do on_window_focus nao encontrada"   # confere que a funcao existe uma vez so
+          b = (
+          "static void on_window_focus(ANativeActivity *a, int focused) {\n"                                                        # mesma assinatura
+          "    if (focused) front_apply_display_mode_ui(a, atomic_load(&g_want_display_hz));\n"                                      # igual ao original: reaplica a taxa de atualizacao
+          "    /* host 1.9: DM_X_KEEP_FOCUS (padrao ligado) = so o onPause (sair do jogo) avisa OutOfFocus; volume, notificacoes e captura de tela nao pausam o jogo */\n"   # explica o ajuste
+          "    { const char *kf = getenv(\"DM_X_KEEP_FOCUS\"); if (!focused && !(kf && atoi(kf) == 0)) return; }\n"               # perdeu foco e o ajuste esta ligado: nao faz nada
+          "    if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2);\n"                                 # igual ao original
+          "}"
+          )
+          s = s.replace(a, b)                                               # troca a funcao
+          open(p, "w", encoding="utf-8").write(s)                           # grava o arquivo
+          print("focusfix applied")                                         # avisa que deu certo
+          PYEOF
+          python3 /tmp/apply_focusfix.py nxnative/dm/android/front_android.c
       - name: Apply sparselog patch
         if: ${{ inputs.sparselog == 'true' }}
         run: |
@@ -368,10 +399,358 @@ jobs:
           print("sparselog 1.6 aplicado")
           PYEOF
           python3 /tmp/apply_sparselog.py nxnative/dm/android
+      - name: Apply ui patch and build classes.dex
+        if: inputs.ui == 'true'
+        run: |
+          J=nxnative/dm/android/java/org/nx2a
+          cat > /tmp/launcher.patch <<'PATCHEOF'
+          --- a/nxnative/dm/android/java/org/nx2a/LauncherActivity.java	2026-12-24 20:46:06.522075639 -0300
+          +++ b/nxnative/dm/android/java/org/nx2a/LauncherActivity.java	2026-12-24 20:46:06.523917917 -0300
+          @@ -3,7 +3,16 @@
+           import android.app.Activity;
+           import android.content.Intent;
+           import android.database.Cursor;
+          +import android.graphics.Bitmap;
+          +import android.graphics.BitmapFactory;
+          +import android.graphics.Canvas;
+           import android.graphics.Color;
+          +import android.graphics.Paint;
+          +import android.graphics.Path;
+          +import android.graphics.PixelFormat;
+          +import android.graphics.drawable.Drawable;
+          +import android.widget.FrameLayout;
+          +import android.widget.ImageView;
+           import android.graphics.Typeface;
+           import android.graphics.drawable.GradientDrawable;
+           import android.net.Uri;
+          @@ -125,24 +134,87 @@
+                           TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+               }
+           
+          +    /** Botao octogonal (cantos cortados) no estilo do menu do port: fundo vermelho-laranja e borda amarela. */
+          +    private final class ChamferDrawable extends Drawable {
+          +        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);    // pincel do preenchimento
+          +        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);  // pincel da borda
+          +        private final Path path = new Path();                           // contorno do octogono
+          +        private final float cut;                                        // tamanho do canto cortado
+          +
+          +        ChamferDrawable(int fillColor, int strokeColor) {
+          +            fill.setColor(fillColor);
+          +            fill.setStyle(Paint.Style.FILL);
+          +            stroke.setColor(strokeColor);
+          +            stroke.setStyle(Paint.Style.STROKE);
+          +            stroke.setStrokeWidth(dp(2));
+          +            cut = dp(9);
+          +        }
+          +
+          +        @Override public void draw(Canvas c) {
+          +            float i = stroke.getStrokeWidth() / 2f;                      // margem para a borda nao ser cortada
+          +            float l = getBounds().left + i, t = getBounds().top + i, r = getBounds().right - i, b = getBounds().bottom - i;
+          +            path.reset();
+          +            path.moveTo(l + cut, t);  path.lineTo(r - cut, t);           // topo
+          +            path.lineTo(r, t + cut);  path.lineTo(r, b - cut);           // direita
+          +            path.lineTo(r - cut, b);  path.lineTo(l + cut, b);           // base
+          +            path.lineTo(l, b - cut);  path.lineTo(l, t + cut);           // esquerda
+          +            path.close();
+          +            c.drawPath(path, fill);
+          +            c.drawPath(path, stroke);
+          +        }
+          +        @Override public void setAlpha(int a) { fill.setAlpha(a); stroke.setAlpha(a); }
+          +        @Override public void setColorFilter(android.graphics.ColorFilter f) { fill.setColorFilter(f); }
+          +        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+          +    }
+          +
+          +    /** Fundo desfocado: le assets/launcher_bg.jpg bem pequeno e deixa o Android esticar suavemente (efeito de desfoque). */
+          +    private Bitmap loadBlurredBackground() {
+          +        try {
+          +            InputStream in = getAssets().open("launcher_bg.jpg");
+          +            BitmapFactory.Options o = new BitmapFactory.Options();
+          +            o.inSampleSize = 24;   // 1920x1080 vira ~80x45 pixels: perde o detalhe
+          +            Bitmap small = BitmapFactory.decodeStream(in, null, o);
+          +            in.close();
+          +            if (small == null) return null;
+          +            // 2a passada: reduz de novo pela metade com filtro, suaviza ainda mais
+          +            Bitmap tiny = Bitmap.createScaledBitmap(small, Math.max(8, small.getWidth() / 2), Math.max(8, small.getHeight() / 2), true);
+          +            return tiny;
+          +        } catch (Throwable t) {
+          +            return null;   // sem imagem: mantem o fundo escuro simples
+          +        }
+          +    }
+          +
+               private Button makeButton(String text, int bgColor) {
+                   Button b = new Button(this);
+                   b.setText(text);
+                   b.setAllCaps(false);
+          -        b.setTextColor(Color.WHITE);
+          +        b.setTextColor(0xFFFFE680);                 // texto amarelo claro como no menu do port
+                   b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                   b.setTypeface(Typeface.DEFAULT_BOLD);
+          -        GradientDrawable bg = new GradientDrawable();
+          -        bg.setColor(bgColor);
+          -        bg.setCornerRadius(dp(10));
+          -        b.setBackground(bg);
+          +        // Todos os botoes ficam vermelho-laranja com borda amarela-laranja; o botao principal e um pouco mais forte
+          +        int fillColor = bgColor == 0xFF1E78FF ? 0xFFE0301E : 0xFFB8281A;
+          +        b.setBackground(new ChamferDrawable(fillColor, 0xFFFFB020));
+          +        b.setStateListAnimator(null);               // tira a sombra padrao do botao
+                   b.setPadding(dp(18), dp(11), dp(18), dp(11));
+                   return b;
+               }
+           
+               private void buildUi() {
+          +        // Raiz: imagem desfocada no fundo, camada escura por cima e o formulario rolavel por cima de tudo
+          +        FrameLayout root = new FrameLayout(this);
+          +        root.setBackgroundColor(0xFF0E1117);
+          +        Bitmap bgBmp = loadBlurredBackground();
+          +        if (bgBmp != null) {
+          +            ImageView bg = new ImageView(this);
+          +            bg.setImageBitmap(bgBmp);
+          +            bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+          +            bg.setImageAlpha(255);
+          +            root.addView(bg, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+          +            View dim = new View(this);
+          +            dim.setBackgroundColor(0x66000000);   // escurece um pouco para o texto ficar legivel
+          +            root.addView(dim, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+          +        }
+                   ScrollView scroll = new ScrollView(this);
+          -        scroll.setBackgroundColor(0xFF0E1117);
+                   scroll.setFillViewport(true);
+           
+                   LinearLayout outer = new LinearLayout(this);
+          @@ -153,9 +225,9 @@
+                   LinearLayout card = new LinearLayout(this);
+                   card.setOrientation(LinearLayout.VERTICAL);
+                   GradientDrawable cardBg = new GradientDrawable();
+          -        cardBg.setColor(0xFF171C26);
+          -        cardBg.setCornerRadius(dp(16));
+          -        cardBg.setStroke(dp(1), 0xFF2B3447);
+          +        cardBg.setColor(0xA6B01818);          // vermelho transparente (A6 = ~65% opaco)
+          +        cardBg.setCornerRadius(dp(22));       // bordas bem arredondadas
+          +        cardBg.setStroke(dp(2), 0xCCFF5A3C);
+                   card.setBackground(cardBg);
+                   card.setPadding(dp(24), dp(20), dp(24), dp(20));
+                   LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(dp(540), LinearLayout.LayoutParams.WRAP_CONTENT);
+          @@ -170,7 +242,7 @@
+           
+                   TextView subtitle = new TextView(this);
+                   subtitle.setText("First launch: select your .nsp or .xci game dump and prod.keys");
+          -        subtitle.setTextColor(0xFF9AA7BD);
+          +        subtitle.setTextColor(0xFFFFD9CF);
+                   subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                   subtitle.setPadding(0, dp(4), 0, dp(14));
+                   card.addView(subtitle);
+          @@ -194,7 +266,7 @@
+                   });
+                   nspLabel = new TextView(this);
+                   nspLabel.setText("No file selected");
+          -        nspLabel.setTextColor(0xFFC5D0E0);
+          +        nspLabel.setTextColor(0xFFFFFFFF);
+                   nspLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                   nspLabel.setPadding(dp(14), 0, 0, 0);
+                   r1.addView(pickNspBtn);
+          @@ -212,7 +284,7 @@
+                   });
+                   keysLabel = new TextView(this);
+                   keysLabel.setText("No file selected");
+          -        keysLabel.setTextColor(0xFFC5D0E0);
+          +        keysLabel.setTextColor(0xFFFFFFFF);
+                   keysLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                   keysLabel.setPadding(dp(14), 0, 0, 0);
+                   r2.addView(pickKeysBtn);
+          @@ -230,7 +302,7 @@
+                   });
+                   updateLabel = new TextView(this);
+                   updateLabel.setText("None");
+          -        updateLabel.setTextColor(0xFF9AA7BD);
+          +        updateLabel.setTextColor(0xFFFFD9CF);
+                   updateLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                   updateLabel.setPadding(dp(14), 0, 0, 0);
+                   r3.addView(pickUpdateBtn);
+          @@ -248,7 +320,7 @@
+                   });
+                   dlcLabel = new TextView(this);
+                   dlcLabel.setText("None");
+          -        dlcLabel.setTextColor(0xFF9AA7BD);
+          +        dlcLabel.setTextColor(0xFFFFD9CF);
+                   dlcLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                   dlcLabel.setPadding(dp(14), 0, 0, 0);
+                   r4.addView(pickDlcBtn);
+          @@ -275,7 +347,7 @@
+                   card.addView(progressBar, pbLp);
+           
+                   progressLabel = new TextView(this);
+          -        progressLabel.setTextColor(0xFF9EC5FF);
+          +        progressLabel.setTextColor(0xFFFFE680);
+                   progressLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                   progressLabel.setPadding(0, dp(6), 0, 0);
+                   progressLabel.setVisibility(View.GONE);
+          @@ -290,7 +362,8 @@
+           
+                   outer.addView(card);
+                   scroll.addView(outer);
+          -        setContentView(scroll);
+          +        root.addView(scroll, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+          +        setContentView(root);
+               }
+           
+               private void openPicker(int requestCode, boolean allowMultiple) {
+          PATCHEOF
+          patch -p1 < /tmp/launcher.patch
+          cat > $J/GameDocumentsProvider.java <<'JAVAEOF'
+          package org.nx2a;
+
+          import android.database.Cursor;
+          import android.database.MatrixCursor;
+          import android.os.CancellationSignal;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.DocumentsContract.Document;
+          import android.provider.DocumentsContract.Root;
+          import android.provider.DocumentsProvider;
+          import android.webkit.MimeTypeMap;
+          import java.io.File;
+          import java.io.FileNotFoundException;
+
+          /** Mostra a pasta de dados do jogo (saves, mods, cache) no app Arquivos do Android. */
+          public final class GameDocumentsProvider extends DocumentsProvider {
+              // Id da raiz que aparece na gaveta do app Arquivos
+              private static final String ROOT_ID = "sxsg";
+              // Colunas que o app Arquivos pergunta sobre a raiz
+              private static final String[] ROOT_COLS = {
+                  Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_ICON, Root.COLUMN_TITLE,
+                  Root.COLUMN_SUMMARY, Root.COLUMN_DOCUMENT_ID, Root.COLUMN_AVAILABLE_BYTES};
+              // Colunas que o app Arquivos pergunta sobre cada arquivo/pasta
+              private static final String[] DOC_COLS = {
+                  Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+                  Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED};
+
+              private File base;   // pasta raiz exposta (Android/data/<pacote>/files)
+
+              @Override public boolean onCreate() {
+                  // O contexto ja existe aqui; getExternalFilesDir pode devolver null se o armazenamento estiver ausente
+                  base = getContext().getExternalFilesDir(null);
+                  return true;
+              }
+
+              // O id de um documento e o caminho relativo a "base" (a raiz e "")
+              private File fileFor(String id) throws FileNotFoundException {
+                  if (base == null) throw new FileNotFoundException("sem armazenamento");
+                  File f = id.isEmpty() ? base : new File(base, id);
+                  try {
+                      // Bloqueia "../" para ninguem sair da pasta do jogo
+                      if (!f.getCanonicalPath().startsWith(base.getCanonicalPath())) throw new FileNotFoundException("fora da raiz");
+                  } catch (java.io.IOException e) { throw new FileNotFoundException(e.getMessage()); }
+                  if (!f.exists()) throw new FileNotFoundException(id);
+                  return f;
+              }
+
+              private String idFor(File f) {
+                  String b = base.getAbsolutePath(), p = f.getAbsolutePath();
+                  return p.length() <= b.length() ? "" : p.substring(b.length() + 1);
+              }
+
+              private static String mimeOf(File f) {
+                  if (f.isDirectory()) return Document.MIME_TYPE_DIR;
+                  String n = f.getName();
+                  int dot = n.lastIndexOf('.');
+                  if (dot >= 0) {
+                      String m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(n.substring(dot + 1).toLowerCase());
+                      if (m != null) return m;
+                  }
+                  return "application/octet-stream";
+              }
+
+              private void addRow(MatrixCursor c, File f) {
+                  int flags = Document.FLAG_SUPPORTS_DELETE | Document.FLAG_SUPPORTS_RENAME;
+                  if (f.isDirectory()) flags |= Document.FLAG_DIR_SUPPORTS_CREATE;
+                  else flags |= Document.FLAG_SUPPORTS_WRITE;
+                  boolean isRoot = f.equals(base);
+                  if (isRoot) flags &= ~(Document.FLAG_SUPPORTS_DELETE | Document.FLAG_SUPPORTS_RENAME);
+                  c.newRow().add(Document.COLUMN_DOCUMENT_ID, idFor(f))
+                          .add(Document.COLUMN_DISPLAY_NAME, isRoot ? "Sonic X Shadow Generations" : f.getName())
+                          .add(Document.COLUMN_MIME_TYPE, mimeOf(f))
+                          .add(Document.COLUMN_FLAGS, flags)
+                          .add(Document.COLUMN_SIZE, f.isDirectory() ? null : f.length())
+                          .add(Document.COLUMN_LAST_MODIFIED, f.lastModified());
+              }
+
+              @Override public Cursor queryRoots(String[] projection) {
+                  MatrixCursor c = new MatrixCursor(projection != null ? projection : ROOT_COLS);
+                  if (base == null) return c;
+                  c.newRow().add(Root.COLUMN_ROOT_ID, ROOT_ID)
+                          .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE | Root.FLAG_SUPPORTS_IS_CHILD)
+                          .add(Root.COLUMN_ICON, getContext().getApplicationInfo().icon)
+                          .add(Root.COLUMN_TITLE, "Sonic X Shadow Generations")
+                          .add(Root.COLUMN_SUMMARY, "Game data: saves, mods, shader cache")
+                          .add(Root.COLUMN_DOCUMENT_ID, "")
+                          .add(Root.COLUMN_AVAILABLE_BYTES, base.getFreeSpace());
+                  return c;
+              }
+
+              @Override public Cursor queryDocument(String id, String[] projection) throws FileNotFoundException {
+                  MatrixCursor c = new MatrixCursor(projection != null ? projection : DOC_COLS);
+                  addRow(c, fileFor(id));
+                  return c;
+              }
+
+              @Override public Cursor queryChildDocuments(String parentId, String[] projection, String sortOrder) throws FileNotFoundException {
+                  MatrixCursor c = new MatrixCursor(projection != null ? projection : DOC_COLS);
+                  File[] kids = fileFor(parentId).listFiles();
+                  if (kids != null) for (File k : kids) addRow(c, k);
+                  return c;
+              }
+
+              @Override public ParcelFileDescriptor openDocument(String id, String mode, CancellationSignal signal) throws FileNotFoundException {
+                  return ParcelFileDescriptor.open(fileFor(id), ParcelFileDescriptor.parseMode(mode));
+              }
+
+              @Override public String createDocument(String parentId, String mime, String name) throws FileNotFoundException {
+                  File dir = fileFor(parentId);
+                  File f = new File(dir, name);
+                  // Se o nome ja existe, acrescenta " (1)", " (2)"...
+                  for (int i = 1; f.exists(); i++) f = new File(dir, name + " (" + i + ")");
+                  try {
+                      if (Document.MIME_TYPE_DIR.equals(mime)) { if (!f.mkdir()) throw new FileNotFoundException("mkdir"); }
+                      else if (!f.createNewFile()) throw new FileNotFoundException("create");
+                  } catch (java.io.IOException e) { throw new FileNotFoundException(e.getMessage()); }
+                  return idFor(f);
+              }
+
+              @Override public void deleteDocument(String id) throws FileNotFoundException {
+                  deleteTree(fileFor(id));
+              }
+
+              private static void deleteTree(File f) {
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) deleteTree(k);
+                  f.delete();
+              }
+
+              @Override public String renameDocument(String id, String newName) throws FileNotFoundException {
+                  File f = fileFor(id);
+                  File to = new File(f.getParentFile(), newName);
+                  if (!f.renameTo(to)) throw new FileNotFoundException("rename");
+                  return idFor(to);
+              }
+
+              @Override public boolean isChildDocument(String parentId, String id) {
+                  return parentId.isEmpty() || id.equals(parentId) || id.startsWith(parentId + "/");
+              }
+          }
+          JAVAEOF
+          # compila o Java com o SDK do Android que ja vem no runner e converte para dex
+          JAR=$(ls -d $ANDROID_HOME/platforms/android-*/android.jar | sort -V | tail -1)
+          D8=$(ls -d $ANDROID_HOME/build-tools/*/d8 | sort -V | tail -1)
+          mkdir -p /tmp/cls /tmp/dex .work/out
+          javac -encoding UTF-8 -source 8 -target 8 -classpath "$JAR" -d /tmp/cls $J/*.java
+          "$D8" --min-api 29 --lib "$JAR" --output /tmp/dex $(find /tmp/cls -name '*.class')
+          cp /tmp/dex/classes.dex /tmp/classes.dex
       - name: Build libdmhost
         run: |
           echo "NDK: $ANDROID_NDK_LATEST_HOME"
           python3 nxnative/dm/android/build.py --game 01005EA01C0FC000 --ndk "$ANDROID_NDK_LATEST_HOME" --release --adrenotools --out .work/out
+      - name: Copy classes.dex into the artifact
+        if: inputs.ui == 'true'
+        run: cp /tmp/classes.dex .work/out/classes.dex
       - name: Write VERSION.txt
         run: |
           {
@@ -382,11 +761,13 @@ jobs:
             echo "mipzero=${{ inputs.mipzero }}"
             echo "census=${{ inputs.census }}"
             echo "sparselog=${{ inputs.sparselog }}"
+            echo "focusfix=${{ inputs.focusfix }}"
+            echo "ui=${{ inputs.ui }}"
             echo "data=$(date -u +%Y-%m-%dT%H:%MZ)"
           } > .work/out/VERSION.txt
           cat .work/out/VERSION.txt
       - uses: actions/upload-artifact@v4
         with:
           # nome do artefato: libdmhost-patch se algum patch (zerodet, emptydet, mipzero ou census) foi aplicado, libdmhost-nopatch se nenhum
-          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true' || inputs.census == 'true' || inputs.sparselog == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
+          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true' || inputs.census == 'true' || inputs.sparselog == 'true' || inputs.focusfix == 'true' || inputs.ui == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
           path: .work/out/
