@@ -24,11 +24,11 @@ on:
         description: notification shade, volume and screenshots no longer pause the game (only leaving the app does); DM_X_KEEP_FOCUS=0 in env.txt turns it off (true or false)
         default: 'true'
       ui:
-        description: launcher screens, native mode (use your own extracted folder in place), save zips, immersive mode and game folder visible in the Files app; patches the C code and builds classes.dex (true or false)
+        description: launcher screens, native mode (use your own extracted folder in place), saves through the Files app, immersive mode and game folder visible in the Files app; patches the C code and builds classes.dex (true or false)
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '2.3'
+        default: '2.4'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -768,6 +768,233 @@ jobs:
           print("native_patch: ok")
           PYEOF2
           python3 /tmp/native_patch.py nxnative/dm/android
+          cat > /tmp/native_patch24.py <<'PYEOF3'
+          #!/usr/bin/env python3
+          """Host 2.4 (roda DEPOIS do native_patch.py): saves pelo app Arquivos (um unico .zip), foco sem reaplicar a taxa de tela, e a suspensao grafica com limite de tempo.
+          Uso: native_patch24.py <pasta nxnative/dm/android>. Cada troca confere que o texto existe uma unica vez."""
+          import sys
+          from pathlib import Path
+
+          A = Path(sys.argv[1])
+
+          def edit(nome, trocas):
+              p = A / nome                                   # arquivo a editar
+              s = p.read_text()                              # le o arquivo inteiro
+              for velho, novo in trocas:                     # cada troca
+                  if s.count(velho) != 1:                    # tem que existir exatamente uma vez
+                      sys.exit(f"{nome}: trecho nao encontrado exatamente uma vez ({s.count(velho)}): {velho[:90]!r}")
+                  s = s.replace(velho, novo)
+              p.write_text(s)                                # grava
+
+          # ---------------- saves_android.c: o zip importado pelo app Arquivos some depois de usado ----------------
+          edit('saves_android.c', [
+           ('''        import_apply_dirs(name, us, usd, req);
+                  rm_tree(us); rm_tree(usd); return;''',
+            '''        import_apply_dirs(name, us, usd, req);
+                  rm_tree(us); rm_tree(usd);
+                  if (!strncmp(name, "import-", 7)) unlink(zipp);   // host 2.4: the zip picked in the Files app was only a copy for this import
+                  return;'''),
+          ])
+
+          # ---------------- front_android.c ----------------
+          edit('front_android.c', [
+           # a) foco: so reaplica o modo de tela quando a taxa mudou (ou na primeira vez)
+           ('if (focused) front_apply_display_mode_ui(a, atomic_load(&g_want_display_hz));',
+            'if (focused) { static int last_hz = -1; int w = atomic_load(&g_want_display_hz); if (w != last_hz) { last_hz = w; front_apply_display_mode_ui(a, w); } }   /* host 2.4: not on every focus gain (volume, print, notification) */'),
+           # b) ids dos metodos Java dos saves
+           ('static jmethodID g_audio_menu_method, g_driver_picker_method,',
+            'static jmethodID g_save_import_method, g_save_export_method;   // host 2.4: the Files app pickers for saves (GameActivity.openSaveImportPicker / openSaveExportPicker)\nstatic jmethodID g_audio_menu_method, g_driver_picker_method,'),
+           ('        g_mods_picker_method = (*env)->GetMethodID(env, activity_class, "openModManager", "()V");',
+            '''        g_save_import_method = (*env)->GetMethodID(env, activity_class, "openSaveImportPicker", "()V");
+                  if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_save_import_method = NULL; }
+                  g_save_export_method = (*env)->GetMethodID(env, activity_class, "openSaveExportPicker", "(Ljava/lang/String;Ljava/lang/String;)V");
+                  if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_save_export_method = NULL; }
+                  g_mods_picker_method = (*env)->GetMethodID(env, activity_class, "openModManager", "()V");'''),
+           # c) Import save abre o app Arquivos
+           ('else if (item == OVM_IMPORT) { dm_haptics_android_tap(); sp_open(); return; }',
+            'else if (item == OVM_IMPORT) { dm_haptics_android_tap(); if (g_save_import_method) menu_call_activity_void(g_save_import_method, "Save import picker"); else sp_open(); return; }'),
+           # d) Export save: cria o .zip e entrega ao app Arquivos
+           ('''static void *export_run(void *a) {
+              (void)a; char name[64], err[600]; int r = dm_saves_export("", name, sizeof name, err, sizeof err);''',
+            '''static int export_to_files_app(const char *zip, const char *name) {   // host 2.4: the Files app asks where to put the .zip; GameActivity answers through nativeOnSaveExported
+              if (!g_save_export_method || !g_act || !g_act->vm || !g_act->clazz) return 0;
+              JNIEnv *e = NULL; int attached = 0;
+              if ((*g_act->vm)->GetEnv(g_act->vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) { if ((*g_act->vm)->AttachCurrentThread(g_act->vm, &e, NULL) != JNI_OK) return 0; attached = 1; }
+              jstring jz = (*e)->NewStringUTF(e, zip), jn = (*e)->NewStringUTF(e, name);
+              (*e)->CallVoidMethod(e, g_act->clazz, g_save_export_method, jz, jn);
+              int ok = !(*e)->ExceptionCheck(e); if (!ok) (*e)->ExceptionClear(e);
+              (*e)->DeleteLocalRef(e, jz); (*e)->DeleteLocalRef(e, jn);
+              if (attached) (*g_act->vm)->DetachCurrentThread(g_act->vm);
+              return ok;
+          }
+          JNIEXPORT void JNICALL Java_org_nx2a_GameActivity_nativeOnSaveExported(JNIEnv *env, jclass cls, jstring jname, jstring jerr) {
+              (void)cls; const char *n = jname ? (*env)->GetStringUTFChars(env, jname, NULL) : NULL, *er = jerr ? (*env)->GetStringUTFChars(env, jerr, NULL) : NULL;
+              int cancelled = er && !strcmp(er, "cancelled");
+              pthread_mutex_lock(&g_sp_mu); snprintf(g_sv_note, sizeof g_sv_note, "%s", er && *er && !cancelled ? er : (n ? n : "")); pthread_mutex_unlock(&g_sp_mu);
+              atomic_store(&g_sv_st, cancelled ? OVX_IDLE : (er && *er) ? OVX_FAILED : OVX_DONE); if (!cancelled) atomic_fetch_add(&g_sv_n, 1);
+              LOG("[saves] export to the Files app: %s", cancelled ? "cancelled" : (er && *er) ? er : "done");
+              if (n) (*env)->ReleaseStringUTFChars(env, jname, n); if (er) (*env)->ReleaseStringUTFChars(env, jerr, er);
+              dm_overlay_redraw();
+          }
+          static void *export_run(void *a) {
+              (void)a; char name[64], err[600]; int r = dm_saves_export("", name, sizeof name, err, sizeof err);
+              if (!r) { char zp[900]; snprintf(zp, sizeof zp, "%s/%s.zip", dm_saves_dir(), name); if (export_to_files_app(zp, name)) return NULL; }   // the Files app answers; otherwise the zip stays in saves/ as before'''),
+           # e) Import: o app guardou o zip escolhido em saves/import-*.zip e o usuario confirmou
+           ('''static void sp_page(int d);
+          static void sp_do(int row) {''',
+            '''JNIEXPORT jstring JNICALL Java_org_nx2a_GameActivity_nativeSavesDir(JNIEnv *env, jclass cls) { (void)cls; return (*env)->NewStringUTF(env, dm_saves_dir()); }
+          JNIEXPORT jboolean JNICALL Java_org_nx2a_GameActivity_nativeRequestSaveImport(JNIEnv *env, jclass cls, jstring jname) {   // host 2.4: import this saves/<name>.zip at the next start; the app ends in 3 s
+              (void)cls; const char *n = (*env)->GetStringUTFChars(env, jname, NULL); int bad = !n || dm_saves_request_import(n); if (n) (*env)->ReleaseStringUTFChars(env, jname, n);
+              if (bad) return JNI_FALSE;
+              pthread_t t; if (pthread_create(&t, NULL, sp_end, NULL)) sp_end(NULL); else pthread_detach(t);
+              return JNI_TRUE;
+          }
+          static void sp_page(int d);
+          static void sp_do(int row) {'''),
+          ])
+
+          # ---------------- hle_nvn.c: a suspensao grafica nao trava mais o app esperando uma apresentacao que nao volta ----------------
+          edit('../gfx/nvn/hle_nvn.c', [
+           ('    if (on) while (g_inflight_api) pthread_cond_wait(&g_susp_cv, &g_susp_mu);',
+            '''    if (on) {   // host 2.4: wait for the presents in progress, but at most 2 s (one stuck without a window used to freeze the app: black screen after leaving early)
+                  struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 2;
+                  while (g_inflight_api) if (pthread_cond_timedwait(&g_susp_cv, &g_susp_mu, &dl)) { LOG("[nvn] graphics suspend: a submit/present did not return in 2 s, going on"); break; }
+              }'''),
+          ])
+
+          # ---------------- GameActivity.java: Arquivos para exportar e importar saves ----------------
+          edit('java/org/nx2a/GameActivity.java', [
+           ('    private static final int REQ_PICK_LSFG_DLL = 2004;',
+            '''    private static final int REQ_PICK_LSFG_DLL = 2004;
+              private static final int REQ_SAVE_EXPORT = 2020;   // host 2.4: where to put the exported .zip
+              private static final int REQ_SAVE_IMPORT = 2021;   // host 2.4: which .zip to import
+              private volatile String pendingSaveZip, pendingSaveName;
+              private static native void nativeOnSaveExported(String name, String error);
+              private static native String nativeSavesDir();
+              private static native boolean nativeRequestSaveImport(String name);'''),
+           ('    public void openLsfgPicker() {',
+            '''    /** Export save: the Files app asks where to put name.zip; the zip made in the app's saves folder is copied there and removed. */
+              public void openSaveExportPicker(final String zipPath, final String name) {
+                  pendingSaveZip = zipPath;
+                  pendingSaveName = name;
+                  runOnUiThread(new Runnable() {
+                      @Override public void run() {
+                          try {
+                              Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                              intent.addCategory(Intent.CATEGORY_OPENABLE);
+                              intent.setType("application/zip");
+                              intent.putExtra(Intent.EXTRA_TITLE, name + ".zip");
+                              startActivityForResult(intent, REQ_SAVE_EXPORT);
+                          } catch (RuntimeException e) {
+                              new File(zipPath).delete();
+                              try { nativeOnSaveExported(name, "Could not open the Files app"); } catch (UnsatisfiedLinkError ignored) {}
+                          }
+                      }
+                  });
+              }
+
+              private void finishSaveExport(final int resultCode, final Intent data) {
+                  final String zip = pendingSaveZip, name = pendingSaveName;
+                  pendingSaveZip = null;
+                  if (zip == null) return;
+                  final Uri out = (resultCode == RESULT_OK && data != null) ? data.getData() : null;
+                  new Thread(new Runnable() {
+                      @Override public void run() {
+                          String err = "";
+                          if (out == null) err = "cancelled";
+                          else {
+                              try (InputStream in = new FileInputStream(zip);
+                                   java.io.OutputStream os = getContentResolver().openOutputStream(out, "w")) {
+                                  if (os == null) throw new IOException("Cannot write there");
+                                  byte[] buf = new byte[65536];
+                                  int n;
+                                  while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                              } catch (Exception e) {
+                                  err = e.getMessage() != null ? e.getMessage() : e.toString();
+                              }
+                          }
+                          new File(zip).delete();
+                          try { nativeOnSaveExported(name, err); } catch (UnsatisfiedLinkError ignored) {}
+                      }
+                  }, "save-export").start();
+              }
+
+              /** Import save: the Files app picks a .zip; it is copied to saves/import-*.zip, the player confirms, and the app restarts with it imported. */
+              public void openSaveImportPicker() {
+                  runOnUiThread(new Runnable() {
+                      @Override public void run() {
+                          try {
+                              Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                              intent.addCategory(Intent.CATEGORY_OPENABLE);
+                              intent.setType("*/*");
+                              intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip", "application/x-zip-compressed", "application/octet-stream"});
+                              startActivityForResult(intent, REQ_SAVE_IMPORT);
+                          } catch (RuntimeException e) {
+                              showToast("Could not open the Files app");
+                          }
+                      }
+                  });
+              }
+
+              private void finishSaveImport(final Uri uri) {
+                  new Thread(new Runnable() {
+                      @Override public void run() {
+                          String dir = null;
+                          try { dir = nativeSavesDir(); } catch (UnsatisfiedLinkError ignored) {}
+                          if (dir == null || dir.isEmpty()) { showToast("Saves folder unavailable"); return; }
+                          new File(dir).mkdirs();
+                          final String name = "import-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new java.util.Date());
+                          final File dst = new File(dir, name + ".zip");
+                          try (InputStream in = getContentResolver().openInputStream(uri); FileOutputStream os = new FileOutputStream(dst)) {
+                              if (in == null) throw new IOException("Cannot read that file");
+                              byte[] buf = new byte[65536];
+                              int n, total = 0;
+                              while ((n = in.read(buf)) > 0) {
+                                  if (total == 0 && (n < 4 || buf[0] != 'P' || buf[1] != 'K')) throw new IOException("That is not a .zip file");
+                                  total += n;
+                                  os.write(buf, 0, n);
+                              }
+                              if (total == 0) throw new IOException("That file is empty");
+                          } catch (Exception e) {
+                              dst.delete();
+                              showToast("Import failed: " + (e.getMessage() != null ? e.getMessage() : e.toString()));
+                              return;
+                          }
+                          runOnUiThread(new Runnable() {
+                              @Override public void run() {
+                                  new AlertDialog.Builder(GameActivity.this)
+                                          .setTitle("Import this save?")
+                                          .setMessage("The game will close and open again with this save.\\nYour current save is backed up first.")
+                                          .setCancelable(false)
+                                          .setPositiveButton("Import", new DialogInterface.OnClickListener() {
+                                              @Override public void onClick(DialogInterface d, int w) {
+                                                  boolean ok = false;
+                                                  try { ok = nativeRequestSaveImport(name); } catch (UnsatisfiedLinkError ignored) {}
+                                                  if (ok) showToast("Closing the game to import the save...");
+                                                  else { dst.delete(); showToast("Could not start the import"); }
+                                              }
+                                          })
+                                          .setNegativeButton("Cancel", new DialogInterface.OnClickListener() {
+                                              @Override public void onClick(DialogInterface d, int w) { dst.delete(); }
+                                          })
+                                          .show();
+                              }
+                          });
+                      }
+                  }, "save-import").start();
+              }
+
+              public void openLsfgPicker() {'''),
+           ('''        super.onActivityResult(requestCode, resultCode, data);
+                  if (resultCode != RESULT_OK || data == null || data.getData() == null) return;''',
+            '''        super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_SAVE_EXPORT) { finishSaveExport(resultCode, data); return; }   // a cancel also has to clean up
+                  if (requestCode == REQ_SAVE_IMPORT) { if (resultCode == RESULT_OK && data != null && data.getData() != null) finishSaveImport(data.getData()); return; }
+                  if (resultCode != RESULT_OK || data == null || data.getData() == null) return;'''),
+          ])
+          print("native_patch24: ok")
+          PYEOF3
+          python3 /tmp/native_patch24.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
@@ -993,6 +1220,27 @@ jobs:
                       if (!f.isFile() || f.length() <= 0L) return false;
                   }
                   return romfsHas(new File(dir, "program1"), "raw/#ActionCommon.ar.00");
+              }
+
+              /** Fecha este processo e pede ao Android para abrir o app de novo (processo limpo, sem nada da extracao na memoria). */
+              private void restartApp() {
+                  try {
+                      Intent li = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                      if (li != null) {
+                          li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                          android.app.PendingIntent pi = android.app.PendingIntent.getActivity(this, 7, li,
+                                  android.app.PendingIntent.FLAG_CANCEL_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+                          android.app.AlarmManager am = (android.app.AlarmManager) getSystemService(ALARM_SERVICE);
+                          if (am != null) am.set(android.app.AlarmManager.RTC, System.currentTimeMillis() + 700, pi);
+                      }
+                  } catch (RuntimeException ignored) {
+                  }
+                  new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                      @Override public void run() {
+                          finishAndRemoveTask();
+                          android.os.Process.killProcess(android.os.Process.myPid());
+                      }
+                  }, 1200L);
               }
 
               private void launchGame() {
@@ -1256,6 +1504,102 @@ jobs:
                   }
                   final boolean hasSonic = new File(folder, "program1/exefs/main").isFile()
                           && new File(folder, "program1/romfs/raw/#ActionCommon.ar.00").isFile();
+                  confirmOwnFolder(folder, root, hasSonic);
+              }
+
+              // ---- host 2.4: tela azul (estilo Sonic, em ingles) que mostra o que foi reconhecido e pergunta se pode seguir ----
+              private static String buildIdOf(File nso) {
+                  try (java.io.RandomAccessFile r = new java.io.RandomAccessFile(nso, "r")) {
+                      byte[] b = new byte[4];
+                      r.seek(0x40);
+                      r.readFully(b);
+                      StringBuilder sb = new StringBuilder();
+                      for (byte x : b) sb.append(String.format("%02x", x & 0xFF));
+                      return sb.toString();
+                  } catch (IOException e) {
+                      return "";
+                  }
+              }
+
+              private static String versionOf(String id, boolean sonic) {
+                  if (sonic) {
+                      if (id.equals("cf18321e")) return "1.00";
+                      if (id.equals("d91c6750")) return "1.01";
+                  } else {
+                      if (id.equals("29245e5b")) return "1.00";
+                      if (id.equals("c8cdbfd6")) return "1.01";
+                  }
+                  return id.isEmpty() ? "unknown" : "unknown build " + id;
+              }
+
+              private static String joinNames(List<String> n) {
+                  if (n.isEmpty()) return "none";
+                  if (n.size() == 1) return n.get(0);
+                  StringBuilder sb = new StringBuilder();
+                  for (int i = 0; i < n.size(); i++) {
+                      if (i > 0) sb.append(i == n.size() - 1 ? " and " : ", ");
+                      sb.append(n.get(i));
+                  }
+                  return sb.toString();
+              }
+
+              private TextView confirmLine(String text, int sp, int color, boolean bold, int topDp) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextColor(color);
+                  t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+                  if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+                  t.setPadding(0, dp(topDp), 0, 0);
+                  return t;
+              }
+
+              private void confirmOwnFolder(final File folder, final File root, final boolean hasSonic) {
+                  String vShadow = versionOf(buildIdOf(new File(folder, "exefs/main")), false);
+                  String vSonic = hasSonic ? versionOf(buildIdOf(new File(folder, "program1/exefs/main")), true) : null;
+                  String version;
+                  if (vSonic == null) version = vShadow + " (Sonic part not found)";
+                  else if (vSonic.equals(vShadow)) version = vShadow;
+                  else version = "Shadow " + vShadow + ", Sonic " + vSonic;
+                  final String[] dlcNames = {"", "Deluxe Edition", "Sonic Jam", "Modern Sonic", "Sonic 3 Movie Pack"};
+                  List<String> dlcs = new ArrayList<>();
+                  for (int i = 1; i <= 8; i++) {
+                      File d = new File(folder, "aoc/" + i);
+                      String[] kids = d.isDirectory() ? d.list() : null;
+                      if (kids == null || kids.length == 0) continue;
+                      dlcs.add(i < dlcNames.length ? dlcNames[i] : "Add-on " + i);
+                  }
+
+                  setThemeBlue();
+                  LinearLayout card = beginScreen();
+                  card.addView(confirmLine("Folder recognized", 20, Color.WHITE, true, 0));
+                  card.addView(confirmLine("Version: " + version, 15, Color.WHITE, false, 10));
+                  card.addView(confirmLine("DLC: " + joinNames(dlcs), 15, Color.WHITE, false, 4));
+                  card.addView(confirmLine("Proceed?", 17, 0xFFFFD23C, true, 14));
+
+                  Button yes = makeChoice("Yes, proceed", "Use this folder and start the game.");
+                  yes.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          buildModeMenu();   // volta ao menu azul (e ao seu aviso) enquanto prepara
+                          runOwnSetup(folder, root, hasSonic);
+                      }
+                  });
+                  LinearLayout.LayoutParams lpY = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  lpY.topMargin = dp(8);
+                  card.addView(yes, lpY);
+
+                  Button no = makeChoice("No, go back", "Pick another folder or another way to set up.");
+                  no.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { buildModeMenu(); }
+                  });
+                  LinearLayout.LayoutParams lpN = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  lpN.topMargin = dp(10);
+                  card.addView(no, lpN);
+                  endScreen(card);
+              }
+
+              private void runOwnSetup(final File folder, final File root, final boolean hasSonic) {
                   errorLabel.setTextColor(0xFFFFFFFF);
                   showError("Preparing your files...");
                   new Thread(new Runnable() {
@@ -1570,6 +1914,7 @@ jobs:
                   pickKeysBtn.setEnabled(!running);
                   if (pickUpdateBtn != null) pickUpdateBtn.setEnabled(!running);
                   if (pickDlcBtn != null) pickDlcBtn.setEnabled(!running);
+                  unpackBtn.setText(running ? "Unpacking..." : "Unpack");   // durante a extracao o botao mostra o que esta acontecendo
                   unpackBtn.setEnabled(ready);
                   unpackBtn.setAlpha(ready ? 1.0f : 0.45f);
               }
@@ -1738,15 +2083,23 @@ jobs:
                               }
                           }
 
+                          if (errorMsg == null) {   // host 2.4: 20 GB acabaram de ser gravados; manda tudo para o armazenamento antes de abrir o jogo
+                              runOnUiThread(new Runnable() {
+                                  @Override public void run() { progressBar.setProgress(1000); progressLabel.setText("Saving the files to storage..."); }
+                              });
+                              try { Runtime.getRuntime().exec("sync").waitFor(); } catch (Exception ignored) {}
+                          }
                           final String finalError = errorMsg;
                           runOnUiThread(new Runnable() {
                               @Override public void run() {
                                   getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                                  running = false;
-                                  updateButtons();
                                   if (finalError == null) {
-                                      launchGame();
+                                      // host 2.4: a tela de escolher arquivos nao volta; o app reabre sozinho em um processo novo (como depois de importar um save)
+                                      progressLabel.setText("Done! Restarting the app... (if it does not open by itself, open it again)");
+                                      restartApp();
                                   } else {
+                                      running = false;
+                                      updateButtons();
                                       showError(finalError);
                                   }
                               }
