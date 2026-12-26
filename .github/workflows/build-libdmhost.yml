@@ -1,0 +1,2109 @@
+name: build-libdmhost
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: commit or tag to build (v1.3.3 = 9040703, v1.3.4 = official release with its own black texture fix)
+        default: 'v1.3.4'
+      patch:
+        description: apply the zerodet patch (true or false)
+        default: 'false'
+      emptydet:
+        description: apply the emptydet log patch (true or false)
+        default: 'false'
+      mipzero:
+        description: apply the mipzero log patch (true or false)
+        default: 'false'
+      census:
+        description: apply the draw census log patch, which lists every shader pair that draws (true or false)
+        default: 'false'
+      sparselog:
+        description: OLD sparse guard, only for ref 9040703 (v1.3.4 already has its own fix, leave false there)
+        default: 'false'
+      focusfix:
+        description: notification shade, volume and screenshots no longer pause the game (only leaving the app does); DM_X_KEEP_FOCUS=0 in env.txt turns it off (true or false)
+        default: 'true'
+      ui:
+        description: launcher screens, native mode (use your own extracted folder in place), save zips, immersive mode and game folder visible in the Files app; patches the C code and builds classes.dex (true or false)
+        default: 'true'
+      hostver:
+        description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
+        default: '2.3'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the commit
+        run: |
+          git remote add upstream https://github.com/SFEZSergey/SXSG-Native.git || true
+          git fetch upstream --tags
+          git checkout "${{ inputs.ref }}"
+          git submodule update --init --recursive
+          git log -1 --oneline
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Apply zerodet patch
+        if: ${{ inputs.patch == 'true' }}
+        run: |
+          cat > /tmp/apply_zerodet.py <<'PYEOF'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          a = "static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f);\n"
+          b = "    } else if (first) vk_tex_prepare(vk_upload_cmd(), im);\n"
+          assert s.count(a) == 1, "anchor A not found"
+          assert s.count(b) == 1, "anchor B not found"
+          s = s.replace(a, a + "static int mem_any(const uint8_t *p, uint64_t n);\n")
+          new = '''    } else if (first) {
+                  vk_tex_prepare(vk_upload_cmd(), im);
+                  // [zerodet] the image's first use, and nothing uploads it: a new image starts as zeros (a compressed one is not even cleared), so a texture whose guest memory
+                  // already holds data is drawn black. Logged (first 150, then every 500th); a compressed one is also uploaded from its guest memory (DM_VK_ZEROFILL_UPLOAD=0 turns that off)
+                  int zcomp = f->compressed || f->dec;
+                  if (tmem && t->L.size && !f->depth && !f->stencil && (zcomp || !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) && mem_any(tmem, t->L.size)) {
+                      static int zn, zfix = -1;
+                      if (zfix < 0) { const char *e = getenv("DM_VK_ZEROFILL_UPLOAD"); zfix = !e || atoi(e) != 0; }
+                      if (zn++ < 150 || zn % 500 == 0)
+                          VKLOG("[zerodet] present %llu: serial %llu %ux%ux%u nvn format %#x target %d levels %u flags %#x pool flags %#x off %lld size %llu compressed %d%s",
+                                (unsigned long long)g_tex_frame, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, t->d.flags,
+                                t->pool ? (unsigned)t->pool->flags : 0u, (long long)t->off, (unsigned long long)t->L.size, zcomp, zfix && zcomp ? " (uploaded)" : "");
+                      if (zfix && zcomp && !im->packaged) { im->pkg_used = g_tex_frame; im->packaged = 1; pkg_upload(im, t, f); }
+                  }
+              }
+          '''
+          s = s.replace(b, new)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("zerodet applied")
+          PYEOF
+          python3 /tmp/apply_zerodet.py nxnative/dm/android/gfx_vk_tex.c
+      - name: Apply emptydet patch
+        if: ${{ inputs.emptydet == 'true' }}
+        run: |
+          cat > /tmp/apply_emptydet.py <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          a = "static uint64_t g_num_um, g_num_im;"
+          b = "            if (im->packaged) im->pkg_used = g_tex_frame;\n            u |= (im->wseq != 0)"
+          assert s.count(a) == 1, "anchor A"
+          assert s.count(b) == 1, "anchor B"
+          helper = '''// [emptydet] a sampled image that nobody ever wrote: no upload from guest memory, no GPU write. Logged once per image (up to 1500 lines).
+          static void empty_sampled_note(const vkimg_t *im, int st, const dmsv_bind *b) {
+              static const vkimg_t *seen[4096]; static int nlog;
+              if (nlog >= 1500) return;
+              unsigned h = (unsigned)(((uintptr_t)im >> 4) * 2654435761u) & 4095u;
+              for (int i = 0; i < 8; i++) {
+                  unsigned k = (h + (unsigned)i) & 4095u;
+                  if (seen[k] == im) return;
+                  if (!seen[k]) { seen[k] = im; break; }
+                  if (i == 7) return;
+              }
+              nlog++;
+              VKLOG("[emptydet] present %llu: sampled image never written: %ux%u layers %u levels %u nvn format %#x target %d flags %#x pool %#llx off %lld size %lld stage %d shader %016llx binding %u",
+                    (unsigned long long)g_tex_frame, im->w, im->h, im->layers, im->levels, im->nvn_format, im->target, (unsigned)im->flags,
+                    (unsigned long long)im->pool, (long long)im->off, (long long)im->size, st,
+                    (unsigned long long)(st >= 0 && st < 6 && S.sh[st] ? S.sh[st]->key : 0), (unsigned)b->binding);
+          }
+          '''
+          s = s.replace(a, helper + a)
+          c = "            if (im->packaged) im->pkg_used = g_tex_frame;\n            if (!storage && !im->packaged && !im->gpu_w && !im->wseq && !im->lin_mem && !im->pkg_sparse) empty_sampled_note(im, st, b);\n            u |= (im->wseq != 0)"
+          s = s.replace(b, c)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("emptydet applied")
+          PYEOF
+          python3 /tmp/apply_emptydet.py nxnative/dm/android/gfx_vk_exec_descriptors.inc
+      - name: Apply mipzero patch
+        if: ${{ inputs.mipzero == 'true' }}
+        run: |
+          cat > /tmp/apply_mipzero.py <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          a = "static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {"
+          b = "            if (need_btnimg) maybe_swap_shadow_btnimg(im, t, lv, ly, slab, blocks);\n"
+          c = "            im->pkg_seen = now;\n"
+          assert s.count(a) == 1, "anchor A"
+          assert s.count(b) == 1, "anchor B"
+          assert s.count(c) == 1, "anchor C"
+          helper = '''// [mipzero] (1) logs a packaged texture whose level 0 has data but a lower level is all zero (up to 300 lines).
+          // (2) [stalezero] remembers images uploaded while their guest memory was all zero; if the memory later gets data and the image was never uploaded again,
+          //     it logs that (up to 300 lines) and, unless DM_VK_STALEFIX=0, uploads it again. Checked at most once per 20 frames per image.
+          static int mem_any(const uint8_t *p, uint64_t n);
+          extern uint64_t g_tex_frame;
+          static __thread int mz_l0;
+          typedef struct { const vkimg_t *im; uint64_t next; unsigned seen; } zup_t;
+          static zup_t g_zup[4096];
+          static pthread_mutex_t g_zup_mu = PTHREAD_MUTEX_INITIALIZER;
+          static void zup_set(const vkimg_t *im, int zero) {
+              pthread_mutex_lock(&g_zup_mu);
+              unsigned h = (unsigned)(((uintptr_t)im >> 4) * 2654435761u) & 4095u;
+              for (int i = 0; i < 16; i++) {
+                  zup_t *e = &g_zup[(h + (unsigned)i) & 4095u];
+                  if (e->im == im) { if (!zero) e->im = NULL; else { e->next = 0; e->seen = 0; } break; }
+                  if (!e->im && zero) { e->im = im; e->next = 0; e->seen = 0; break; }
+              }
+              pthread_mutex_unlock(&g_zup_mu);
+          }
+          static int zup_stale(const vkimg_t *im, const tex_t *t, const uint8_t *tmem) {
+              static int nlog, nstale, nused; int hit = 0, used = 0;
+              pthread_mutex_lock(&g_zup_mu);
+              unsigned h = (unsigned)(((uintptr_t)im >> 4) * 2654435761u) & 4095u;
+              for (int i = 0; i < 16; i++) {
+                  zup_t *e = &g_zup[(h + (unsigned)i) & 4095u];
+                  if (e->im != im) continue;
+                  if (g_tex_frame < e->next) break;
+                  e->next = g_tex_frame + 20;
+                  pthread_mutex_unlock(&g_zup_mu);
+                  if (tmem && mem_any(tmem, t->L.size)) hit = 1;
+                  pthread_mutex_lock(&g_zup_mu);
+                  if (!hit && ++e->seen == 3) used = 1;
+                  break;
+              }
+              pthread_mutex_unlock(&g_zup_mu);
+              if (used && nused < 300 && !im->gpu_w && !im->wseq) { nused++;
+                  VKLOG("[zeroused] present %llu: serial %llu %ux%ux%u nvn format %#x target %d levels %u flags %#x pool-off %lld: still ALL ZERO after being sampled 3 times (no GPU write) ",
+                        (unsigned long long)g_tex_frame, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, (unsigned)t->d.flags, (long long)t->off); }
+              if (hit) {
+                  const char *e = getenv("DM_VK_STALEFIX"); int fix = !e || atoi(e) != 0;
+                  nstale++;
+                  if (nlog < 300) { nlog++;
+                      VKLOG("[stalezero] present %llu: serial %llu %ux%ux%u nvn format %#x target %d levels %u flags %#x pool-off %lld: uploaded as zeros, memory now has data, never uploaded again (%d so far) -> %s",
+                            (unsigned long long)g_tex_frame, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, (unsigned)t->d.flags,
+                            (long long)t->off, nstale, fix ? "uploading again" : "left as is"); }
+                  return fix;
+              }
+              return 0;
+          }
+          static void mipzero_note(const vkimg_t *im, const tex_t *t, unsigned lv, unsigned ly, const uint8_t *dst, size_t slab) {
+              static int nlog;
+              if (ly != 0) return;
+              int any = mem_any(dst, slab);
+              if (lv == 0) { mz_l0 = any; zup_set(im, !any); }
+              if (any || lv == 0 || !mz_l0 || nlog >= 300) return;
+              nlog++;
+              VKLOG("[mipzero] serial %llu %ux%ux%u nvn format %#x target %d levels %u layers %u flags %#x pool-off %lld: level %u is ALL ZERO (%zu bytes) while level 0 has data",
+                    (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, im->levels, im->layers, (unsigned)t->d.flags,
+                    (long long)t->off, lv, slab);
+          }
+          '''
+          s = s.replace(a, helper + a)
+          s = s.replace(b, "            mipzero_note(im, t, lv, ly, dst, slab);\n" + b)
+          s = s.replace(c, "            if (!im->pkg_sparse && zup_stale(im, t, tmem)) pkg_upload(im, t, f);\n" + c)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("mipzero applied")
+          PYEOF
+          python3 /tmp/apply_mipzero.py nxnative/dm/android/gfx_vk_tex.c
+      - name: Apply envfix patch (env.txt reader, version banner)
+        run: |
+          cat > /tmp/envfix.c.txt <<'CEOF'
+          static int env_hex16_ok(const char *a, size_t n) { if (n != 16) return 0; for (size_t i = 0; i < n; i++) { char c = a[i]; if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0; } return 1; }
+          static void env_list_check(const char *key, const char *val, int max) {   // listas de chaves de shader (SKIPFS, SKIPVS): conta, acha repetidas e fora do formato (sinal de texto antigo misturado)
+              const char *tk[256]; size_t tl[256]; int n = 0, bad = 0, rep = 0; const char *q = val;
+              while (*q && n < 256) { const char *c = strchr(q, ','); size_t l = c ? (size_t)(c - q) : strlen(q); tk[n] = q; tl[n] = l; n++; q = c ? c + 1 : q + l; }
+              for (int i = 0; i < n; i++) { if (!env_hex16_ok(tk[i], tl[i])) bad++; for (int j = 0; j < i; j++) if (tl[j] == tl[i] && !strncasecmp(tk[j], tk[i], tl[i])) { rep++; break; } }
+              LOG("[env.txt]   lista %s: %d chaves (%d repetidas, %d fora do formato de 16 digitos)%s", key, n, rep, bad, n > max ? " -> o jogo so usa as primeiras" : "");
+              if (n > max) LOG("[env.txt]   AVISO: %s tem %d chaves e so as %d primeiras valem (%d a mais: texto antigo misturado?)", key, n, max, n - max);
+          }
+          static void env_file(const char *path) {   // KEY=VALUE por linha (# comentario). Host 1.3: le o arquivo todo, para no marcador #FIM (o que vem depois e ignorado), e avisa de sobras, repetidas e listas estranhas
+              LOG("[host] versao __HOSTVER__ (ref __REF__) patches: zerodet=__ZERODET__ emptydet=__EMPTYDET__ mipzero=__MIPZERO__ census=__CENSUS__");
+              FILE *f = fopen(path, "rb");
+              LOG("[env.txt] arquivo: %s (%s)", path, f ? "lido" : "NAO ENCONTRADO");
+              if (!f) return;
+              enum { ENV_MAX = 65536 };
+              char *buf = (char *)malloc(ENV_MAX + 1); if (!buf) { fclose(f); return; }
+              size_t total = fread(buf, 1, ENV_MAX, f); buf[total] = 0; fclose(f);
+              LOG("[env.txt] tamanho do arquivo: %zu bytes", total);
+              int ln = 0, ativos = 0, ignor = 0, fim = 0; char *p = buf;
+              while (*p) {
+                  char *nl = strchr(p, '\n'); size_t len = nl ? (size_t)(nl - p) : strlen(p);
+                  char line[2048]; size_t cp = len < sizeof line - 1 ? len : sizeof line - 1; memcpy(line, p, cp); line[cp] = 0;
+                  p += len + (nl ? 1 : 0); ln++;
+                  char *e = line + strlen(line); while (e > line && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+                  char *s = line; while (*s == ' ' || *s == '\t') s++;
+                  if (!*s) continue;
+                  if (*s == '#') {
+                      if (!strncasecmp(s, "#FIM", 4)) { fim = ln; break; }
+                      continue;
+                  }
+                  char *eq = strchr(s, '=');
+                  if (!eq) { LOG("[env.txt] linha %d IGNORADA (sem '=': sobra de texto antigo?): %.70s", ln, s); ignor++; continue; }
+                  *eq = 0; char *k = s; char *ke = eq; while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = 0;
+                  int okname = *k != 0; for (char *c = k; *c; c++) if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_')) okname = 0;
+                  if (!okname) { LOG("[env.txt] linha %d IGNORADA (nome invalido: sobra de texto antigo?): %.70s", ln, s); ignor++; continue; }
+                  const char *v = eq + 1; while (*v == ' ' || *v == '\t') v++;
+                  { const char *cur = getenv(k); if (cur) { LOG("[env.txt] %s=%s -> IGNORADO (ja estava definido como %s: linha repetida ou definida antes)", k, v, cur); ignor++; continue; } }
+                  LOG("[env.txt] %s=%s -> ATIVO", k, v); ativos++;
+                  if (!strcmp(k, "DM_VK_X_SKIPFS")) env_list_check(k, v, 16);
+                  else if (!strcmp(k, "DM_VK_X_SKIPVS")) env_list_check(k, v, 8);
+                  setenv(k, v, 0);
+              }
+              if (fim) { size_t resto = strlen(p); LOG("[env.txt] marcador #FIM na linha %d: o resto do arquivo (%zu bytes) foi IGNORADO", fim, resto); }
+              else LOG("[env.txt] aviso: o arquivo nao tem a linha #FIM no fim; se o editor deixar texto antigo no final, ele pode ser lido junto");
+              LOG("[env.txt] resumo: %d linhas lidas, %d ativas, %d ignoradas", ln, ativos, ignor);
+              free(buf);
+          }
+          CEOF
+          cat > /tmp/apply_envfix.py <<'PYEOF'
+          import sys
+          # uso: apply_envfix.py front_android.c hostver ref zerodet emptydet mipzero census  (o texto novo da funcao vem de envfix.c.txt ao lado)
+          p, hostver, ref, zd, ed, mz, ce = sys.argv[1:8]
+          new = open(sys.argv[8], encoding='utf-8').read()
+          for k, v in (('__HOSTVER__', hostver), ('__REF__', ref), ('__ZERODET__', zd), ('__EMPTYDET__', ed), ('__MIPZERO__', mz), ('__CENSUS__', ce)):
+              new = new.replace(k, v)
+          s = open(p, encoding='utf-8').read()
+          a = 'static void env_file(const char *path) {   // KEY=VALUE per line (# comments): switches without rebuilding, as the iOS app\'s Documents/env.txt\n'
+          b = '// ---- a RomFS outside the app\'s files folder (env.txt\'s DM_ROMFS'
+          assert s.count(a) == 1, "anchor A"
+          assert s.count(b) == 1, "anchor B"
+          i = s.index(a); j = s.index(b)
+          assert 0 < j - i < 1500, "env_file size unexpected"
+          s = s[:i] + new + s[j:]
+          open(p, 'w', encoding='utf-8').write(s)
+          print("envfix applied")
+          PYEOF
+          python3 /tmp/apply_envfix.py nxnative/dm/android/front_android.c "${{ inputs.hostver }}" "${{ inputs.ref }}" "${{ inputs.patch }}" "${{ inputs.emptydet }}" "${{ inputs.mipzero }}" "${{ inputs.census }}" /tmp/envfix.c.txt
+      - name: Apply census patch
+        if: ${{ inputs.census == 'true' }}
+        run: |
+          cat > /tmp/census.c.txt <<'CEOF'
+              {   // censo (host 1.4): quais pares de shader (vertex, fragment) desenham, quantos draws cada um faz e quantos deles NAO tem nenhuma textura de material de verdade (2D com mipmaps) ligada, por bloco de 300 presents; uma linha por par, o mais usado primeiro
+                  static uint64_t c_vs[256], c_fs[256]; static uint32_t c_n[256], c_w[256], c_h[256], c_ph[256]; static int c_cnt, c_lost; static uint64_t c_blk = ~0ull, c_ndraw;
+                  uint64_t blk = (uint64_t)g_tex_frame / 300;
+                  if (blk != c_blk) {
+                      if (c_blk != ~0ull && c_cnt) {
+                          VKLOG("[census] presents %llu a %llu: %d pares de shader, %llu draws%s", (unsigned long long)(c_blk * 300), (unsigned long long)(c_blk * 300 + 299), c_cnt, (unsigned long long)c_ndraw, c_lost ? " (tabela cheia: alguns pares nao foram contados)" : "");
+                          for (int shown = 0; shown < 60; shown++) {
+                              int b = -1; for (int i = 0; i < c_cnt; i++) if (c_n[i] && (b < 0 || c_n[i] > c_n[b])) b = i;
+                              if (b < 0) break;
+                              VKLOG("[census]   vs %016llx fs %016llx draws %u sem_textura_real %u (alvo %ux%u)", (unsigned long long)c_vs[b], (unsigned long long)c_fs[b], c_n[b], c_ph[b], c_w[b], c_h[b]); c_n[b] = 0;
+                          }
+                      }
+                      c_cnt = 0; c_lost = 0; c_ndraw = 0; c_blk = blk;
+                  }
+                  uint64_t c_kv = S.sh[0]->key, c_kf = S.sh[1] ? S.sh[1]->key : 0; int c_i;
+                  for (c_i = 0; c_i < c_cnt; c_i++) if (c_vs[c_i] == c_kv && c_fs[c_i] == c_kf) break;
+                  if (c_i == c_cnt) { if (c_cnt < 256) { c_vs[c_i] = c_kv; c_fs[c_i] = c_kf; c_n[c_i] = 0; c_ph[c_i] = 0; c_w[c_i] = S.pass_w; c_h[c_i] = S.pass_h; c_cnt++; } else { c_lost++; c_i = -1; } }
+                  if (c_i >= 0) {
+                      int c_real = 0;   // existe alguma textura 2D com mais de 1 nivel de mipmap ligada no fragment shader (slots 0 a 31)?
+                      for (int c_slot = 0; c_slot < 32 && !c_real; c_slot++) {
+                          uint64_t c_h2 = vk_tex_slot_handle(S.tex[1], S.img[1], (unsigned)c_slot); if (!c_h2) continue;
+                          int c_tid = (int)(c_h2 & 0xfffff); const view_t *c_v = NULL; const tex_t *c_t = NULL;
+                          if (c_tid && vk_tex_by_id(c_tid, &c_v, &c_t) && c_t && c_t->d.levels > 1 && c_t->d.target == 1) c_real = 1;
+                      }
+                      c_n[c_i]++; if (!c_real) c_ph[c_i]++;
+                  }
+                  c_ndraw++;
+              }
+          CEOF
+          cat > /tmp/apply_census.py <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          new = open(sys.argv[2], encoding='utf-8').read()
+          s = open(p, encoding='utf-8').read()
+          a = "    for (int i = 0; i < g_x_nskipfs; i++) if (S.sh[1] && S.sh[1]->key == g_x_skipfs[i]) return 0;\n"
+          assert s.count(a) == 1, "anchor A"
+          s = s.replace(a, a + new)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("census applied")
+          PYEOF
+          python3 /tmp/apply_census.py nxnative/dm/android/gfx_vk_exec_draws.inc /tmp/census.c.txt
+      - name: Apply focusfix patch
+        if: ${{ inputs.focusfix == 'true' }}
+        run: |
+          cat > /tmp/apply_focusfix.py <<'PYEOF'
+          # host 1.9: perder o foco da janela (aba de notificacoes, volume, captura de tela) nao avisa mais o jogo "OutOfFocus" enquanto o app continua na frente
+          import sys                                                        # argv[1] = caminho do front_android.c
+          p = sys.argv[1]                                                   # arquivo que vai ser editado
+          s = open(p, encoding="utf-8").read()                              # le o arquivo inteiro
+          a = "static void on_window_focus(ANativeActivity *a, int focused) { if (focused) front_apply_display_mode_ui(a, atomic_load(&g_want_display_hz)); if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2); }"   # a funcao original, linha unica
+          assert s.count(a) == 1, "ancora do on_window_focus nao encontrada"   # confere que a funcao existe uma vez so
+          b = (
+          "static void on_window_focus(ANativeActivity *a, int focused) {\n"                                                        # mesma assinatura
+          "    if (focused) front_apply_display_mode_ui(a, atomic_load(&g_want_display_hz));\n"                                      # igual ao original: reaplica a taxa de atualizacao
+          "    /* host 1.9: DM_X_KEEP_FOCUS (padrao ligado) = so o onPause (sair do jogo) avisa OutOfFocus; volume, notificacoes e captura de tela nao pausam o jogo */\n"   # explica o ajuste
+          "    { const char *kf = getenv(\"DM_X_KEEP_FOCUS\"); if (!focused && !(kf && atoi(kf) == 0)) return; }\n"               # perdeu foco e o ajuste esta ligado: nao faz nada
+          "    if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2);\n"                                 # igual ao original
+          "}"
+          )
+          s = s.replace(a, b)                                               # troca a funcao
+          open(p, "w", encoding="utf-8").write(s)                           # grava o arquivo
+          print("focusfix applied")                                         # avisa que deu certo
+          PYEOF
+          python3 /tmp/apply_focusfix.py nxnative/dm/android/front_android.c
+      - name: Apply sparselog patch
+        if: ${{ inputs.sparselog == 'true' }}
+        run: |
+          cat > /tmp/apply_sparselog.py <<'PYEOF'
+          # host 1.6: texturas sparse copiadas so com zeros: marca, lista as desenhadas e recopia de tempos em tempos
+          import sys                                              # argv[1] = pasta nxnative/dm/android
+          d = sys.argv[1]                                         # pasta dos arquivos
+          def rd(n): return open(d + "/" + n, encoding="utf-8").read()   # le um arquivo
+          def wr(n, s): open(d + "/" + n, "w", encoding="utf-8").write(s)   # grava um arquivo
+          def sub(s, a, b, n=1):                                  # troca o trecho a por b, exigindo que exista n vezes
+              assert s.count(a) == n, "ancora: " + a[:50]         # confere que a ancora existe
+              return s.replace(a, b)                              # faz a troca
+          # A) campos novos no vkimg_t
+          h = rd("gfx_vk.h")                                      # cabecalho
+          a = "    uint64_t pkg_vgen; int pkg_sparse;"             # inicio da linha que ja existe
+          i = h.index(a); j = h.index("\n", i) + 1                # fim dessa linha
+          assert h.count(a) == 1                                  # so uma vez
+          h = h[:j] + "    uint8_t pkg_zero; uint64_t pkg_zchk;   // host 1.6: a ultima copia desta textura sparse foi toda zero; o present da ultima recopia tentada\n" + h[j:]
+          wr("gfx_vk.h", h)
+          # B) marca zero no upload e recopia no lookup
+          t = rd("gfx_vk_tex.c")                                  # codigo das texturas
+          a = "uint64_t miss = nvn_sparse_copy(t->pool, copy, (uint64_t)(uintptr_t)tmem, t->L.size); mem = copy;\n"
+          new = (
+          "        { extern uint64_t g_tex_frame; uint64_t nz = 0, words = t->L.size / 8; for (uint64_t q = 0; q < words; q++) { uint64_t w; memcpy(&w, copy + q * 8, 8); nz += w != 0; }   // host 1.6: quantas palavras da copia nao sao zero\n"
+          "          int was_zero = im->pkg_zero; im->pkg_zero = nz == 0;   // guarda se esta copia foi toda zero\n"
+          "          { static int sg_on = -1, sg_n; if (sg_on < 0) { const char *e = getenv(\"DM_X_SPARSEZEROGUARD\"); sg_on = !e || atoi(e) != 0; VKLOG(\"[zerotex] guarda contra recopia toda zero: %s\", sg_on ? \"LIGADA\" : \"desligada\"); }   // host 1.7\n"
+          "            if (sg_on && nz == 0 && im->packaged > 1) { sg_n++; if (sg_n <= 60 || sg_n % 500 == 0) VKLOG(\"[zerotex] recopia toda zero ignorada (n %d): serial %llu %ux%u fmt %#x levels %u no present %llu; o que a GPU copiou fica\", sg_n, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, im->levels, (unsigned long long)g_tex_frame); free(copy); return; } }\n"
+          "          static int zl_n; if (was_zero && nz && zl_n < 3000) { zl_n++; VKLOG(\"[zerotex] serial %llu %ux%u fmt %#x levels %u: deixou de ser zero no present %llu (palavras nao zero %llu de %llu)\", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, im->levels, (unsigned long long)g_tex_frame, (unsigned long long)nz, (unsigned long long)words); } }\n")
+          t = sub(t, a, a + new)                                  # insere depois da copia
+          a = "            if (im->pkg_sparse) { if (nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size, im->pkg_vgen, im->pkg_stamp)) pkg_upload(im, t, f); }   // mapped or written since\n"
+          new = (
+          "            if (im->pkg_sparse) {   // host 1.6: alem de 'mapeada ou escrita desde o upload', recopia a que a ultima copia foi toda zero (no maximo a cada 30 presents por textura e 16 por present)\n"
+          "                int zr = 0; static int zr_on = -1; static uint64_t zr_frame, zr_cnt;\n"
+          "                if (zr_on < 0) { const char *e = getenv(\"DM_X_ZEROREFRESH\"); zr_on = e && atoi(e) != 0; /* host 1.7: DESLIGADA por padrao (ligada, ela sobrescrevia com zeros o que a GPU copiou) */ VKLOG(\"[zerotex] recopia de texturas sparse zeradas: %s\", zr_on ? \"LIGADA\" : \"desligada\"); }\n"
+          "                if (zr_on && im->pkg_zero && g_tex_frame >= im->pkg_zchk + 30) { if (zr_frame != g_tex_frame) { zr_frame = g_tex_frame; zr_cnt = 0; } if (zr_cnt < 16) { zr_cnt++; zr = 1; im->pkg_zchk = g_tex_frame; } }\n"
+          "                if (zr || nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)tmem, t->L.size, im->pkg_vgen, im->pkg_stamp)) pkg_upload(im, t, f);\n"
+          "            }   // mapped or written since\n")
+          t = sub(t, a, new)                                      # troca a linha original
+          a = "uint64_t g_tex_frame;\n"
+          fn = (
+          "// host 1.6: texturas sparse desenhadas com a ultima copia toda zero, por bloco de 600 presents\n"
+          "void vk_zt_note(const tex_t *t, const vkimg_t *im) {\n"
+          "    static uint64_t zb = ~0ull, zs[48]; static uint32_t zn[48], zw[48], zh[48], zf[48], zl[48]; static int zc;   // tabela do bloco\n"
+          "    uint64_t blk = g_tex_frame / 600;                   // bloco atual\n"
+          "    if (blk != zb) {                                    // mudou de bloco: escreve o do bloco anterior\n"
+          "        if (zb != ~0ull && zc) { VKLOG(\"[zerotex] presents %llu a %llu: %d texturas desenhadas com a ultima copia toda zero\", (unsigned long long)(zb * 600), (unsigned long long)(zb * 600 + 599), zc);\n"
+          "            for (int q = 0; q < zc; q++) VKLOG(\"[zerotex]   serial %llu %ux%u fmt %#x levels %u binds %u\", (unsigned long long)zs[q], zw[q], zh[q], zf[q], zl[q], zn[q]); }\n"
+          "        zc = 0; zb = blk;                               // comeca tabela nova\n"
+          "    }\n"
+          "    int q; for (q = 0; q < zc; q++) if (zs[q] == t->serial) break;   // ja esta na tabela?\n"
+          "    if (q == zc && zc < 48) { zs[zc] = t->serial; zn[zc] = 0; zw[zc] = t->d.width; zh[zc] = t->d.height; zf[zc] = t->d.format; zl[zc] = im->levels; zc++; }\n"
+          "    if (q < zc) zn[q]++;                                // conta o bind\n"
+          "}\n")
+          t = sub(t, a, a + fn)                                   # logo depois da definicao de g_tex_frame
+          wr("gfx_vk_tex.c", t)
+          # C) chama a nota no bind (so no caminho que tem a textura em maos: o segundo)
+          x = rd("gfx_vk_exec_descriptors.inc")
+          a = "            im->used = g_tex_frame; im->last_use = fence;\n            if (im->packaged) im->pkg_used = g_tex_frame;\n"
+          assert x.count(a) == 2, "ancora bind"
+          k = x.index(a, x.index(a) + 1) + len("            im->used = g_tex_frame; im->last_use = fence;\n")   # depois da 2a ocorrencia
+          x = x[:k] + "            if (im->pkg_zero) { void vk_zt_note(const tex_t *, const vkimg_t *); vk_zt_note(t, im); }   // host 1.6\n" + x[k:]
+          wr("gfx_vk_exec_descriptors.inc", x)
+          print("sparselog 1.6 aplicado")
+          PYEOF
+          python3 /tmp/apply_sparselog.py nxnative/dm/android
+      - name: Apply native-mode, zip-saves and immersive patch
+        if: inputs.ui == 'true'
+        run: |
+          cat > nxnative/dm/android/zipio.h <<'ZIPEOF'
+          // Minimal ZIP reader/writer for the save manager (zlib's deflate/inflate). A save zip holds <TitleID>/<files> like a Switch emulator's export,
+          // and <TitleID>_device/<files> for the device save, when the game has one.
+          #pragma once
+          #include <dirent.h>
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/stat.h>
+          #include <time.h>
+          #include <unistd.h>
+          #include <zlib.h>
+
+          #define ZIP_TID "01005EA01C0FC000"   // the folder name inside the zip (the game's title id, as an emulator names a save)
+
+          typedef struct { FILE *f; long n; uint32_t cd_off, cd_size; unsigned char *cd; size_t cd_len, cd_cap; uint16_t dos_t, dos_d; } zip_w_t;
+
+          static void zip_le16(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
+          static void zip_le32(unsigned char *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (unsigned char)(v >> (8 * i)); }
+          static unsigned zip_rd16(const unsigned char *p) { return p[0] | (unsigned)p[1] << 8; }
+          static uint32_t zip_rd32(const unsigned char *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+          static int zip_cd_add(zip_w_t *w, const void *d, size_t n) {   // grows the central directory kept in memory
+              if (w->cd_len + n > w->cd_cap) { size_t c = w->cd_cap ? w->cd_cap * 2 : 4096; while (c < w->cd_len + n) c *= 2;
+                  unsigned char *q = realloc(w->cd, c); if (!q) return -ENOMEM; w->cd = q; w->cd_cap = c; }
+              memcpy(w->cd + w->cd_len, d, n); w->cd_len += n; return 0;
+          }
+          // one file: its bytes are deflated in memory (saves are small), stored when that is not smaller
+          static int zip_add_file(zip_w_t *w, const char *abs_path, const char *name) {
+              FILE *in = fopen(abs_path, "rb"); if (!in) return -errno;
+              fseek(in, 0, SEEK_END); long sz = ftell(in); fseek(in, 0, SEEK_SET);
+              if (sz < 0 || sz > (512L << 20)) { fclose(in); return -EFBIG; }
+              unsigned char *raw = malloc(sz ? (size_t)sz : 1), *cmp = NULL; if (!raw) { fclose(in); return -ENOMEM; }
+              if (sz && fread(raw, 1, (size_t)sz, in) != (size_t)sz) { int e = errno ? errno : EIO; fclose(in); free(raw); return -e; }
+              fclose(in);
+              uint32_t crc = (uint32_t)crc32(0L, raw, (uInt)sz);
+              uLongf clen = compressBound((uLong)sz); cmp = malloc(clen ? clen : 1); if (!cmp) { free(raw); return -ENOMEM; }
+              int method = 8; z_stream z; memset(&z, 0, sizeof z);
+              if (deflateInit2(&z, 6, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) { free(raw); free(cmp); return -EIO; }
+              z.next_in = raw; z.avail_in = (uInt)sz; z.next_out = cmp; z.avail_out = (uInt)clen;
+              int zr = deflate(&z, Z_FINISH); size_t dlen = z.total_out; deflateEnd(&z);
+              const unsigned char *data = cmp;
+              if (zr != Z_STREAM_END || dlen >= (size_t)sz) { method = 0; data = raw; dlen = (size_t)sz; }
+              size_t nl = strlen(name); long off = ftell(w->f);
+              unsigned char h[30]; memset(h, 0, sizeof h);
+              zip_le32(h, 0x04034b50); zip_le16(h + 4, 20); zip_le16(h + 6, 0x0800);   // bit 11: UTF-8 names
+              zip_le16(h + 8, (unsigned)method); zip_le16(h + 10, w->dos_t); zip_le16(h + 12, w->dos_d);
+              zip_le32(h + 14, crc); zip_le32(h + 18, (uint32_t)dlen); zip_le32(h + 22, (uint32_t)sz); zip_le16(h + 26, (unsigned)nl);
+              int r = 0;
+              if (fwrite(h, 1, 30, w->f) != 30 || fwrite(name, 1, nl, w->f) != nl || (dlen && fwrite(data, 1, dlen, w->f) != dlen)) r = -EIO;
+              unsigned char c[46]; memset(c, 0, sizeof c);
+              zip_le32(c, 0x02014b50); zip_le16(c + 4, 20); zip_le16(c + 6, 20); zip_le16(c + 8, 0x0800); zip_le16(c + 10, (unsigned)method);
+              zip_le16(c + 12, w->dos_t); zip_le16(c + 14, w->dos_d); zip_le32(c + 16, crc); zip_le32(c + 20, (uint32_t)dlen); zip_le32(c + 24, (uint32_t)sz);
+              zip_le16(c + 28, (unsigned)nl); zip_le32(c + 42, (uint32_t)off);
+              if (!r) r = zip_cd_add(w, c, 46); if (!r) r = zip_cd_add(w, name, nl);
+              if (!r) w->n++;
+              free(raw); free(cmp); return r;
+          }
+          static int zip_add_tree(zip_w_t *w, const char *dir, const char *prefix) {   // dir's files as prefix/<relative path>
+              DIR *d = opendir(dir); if (!d) return -errno;
+              struct dirent *e; int r = 0;
+              while (!r && (e = readdir(d))) {
+                  if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                  char a[1200], n[1200]; struct stat st; snprintf(a, sizeof a, "%s/%s", dir, e->d_name); snprintf(n, sizeof n, "%s/%s", prefix, e->d_name);
+                  if (lstat(a, &st)) { r = -errno; break; }
+                  if (S_ISDIR(st.st_mode)) r = zip_add_tree(w, a, n); else if (S_ISREG(st.st_mode)) r = zip_add_file(w, a, n);
+              }
+              closedir(d); return r;
+          }
+          // zip_path from the save tree (and the device tree when given): 0, or -errno
+          static int zip_make(const char *zip_path, const char *save_dir, const char *dev_dir) {
+              zip_w_t w; memset(&w, 0, sizeof w);
+              w.f = fopen(zip_path, "wb"); if (!w.f) return -errno;
+              time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
+              w.dos_t = (uint16_t)(tm.tm_hour << 11 | tm.tm_min << 5 | tm.tm_sec / 2); w.dos_d = (uint16_t)(((tm.tm_year - 80) << 9) | ((tm.tm_mon + 1) << 5) | tm.tm_mday);
+              int r = zip_add_tree(&w, save_dir, ZIP_TID);
+              if (!r && dev_dir) r = zip_add_tree(&w, dev_dir, ZIP_TID "_device");
+              if (!r) {
+                  w.cd_off = (uint32_t)ftell(w.f);
+                  if (w.cd_len && fwrite(w.cd, 1, w.cd_len, w.f) != w.cd_len) r = -EIO;
+                  unsigned char e[22]; memset(e, 0, sizeof e);
+                  zip_le32(e, 0x06054b50); zip_le16(e + 8, (unsigned)w.n); zip_le16(e + 10, (unsigned)w.n); zip_le32(e + 12, (uint32_t)w.cd_len); zip_le32(e + 16, w.cd_off);
+                  if (!r && fwrite(e, 1, 22, w.f) != 22) r = -EIO;
+              }
+              free(w.cd);
+              if (fflush(w.f) && !r) r = -EIO;
+              if (!r && fsync(fileno(w.f)) && errno != EINVAL) r = -errno;
+              if (fclose(w.f) && !r) r = -EIO;
+              return r;
+          }
+
+          // ---- reading ----
+          static int zip_load(const char *path, unsigned char **buf, size_t *len) {   // the whole file (saves are small); a zip over 512 MB is not a save
+              FILE *f = fopen(path, "rb"); if (!f) return -errno;
+              fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+              if (sz < 22 || sz > (512L << 20)) { fclose(f); return -EINVAL; }
+              *buf = malloc((size_t)sz); if (!*buf) { fclose(f); return -ENOMEM; }
+              if (fread(*buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(*buf); *buf = NULL; return -EIO; }
+              fclose(f); *len = (size_t)sz; return 0;
+          }
+          static int zip_find_cd(const unsigned char *b, size_t len, size_t *cd_off, unsigned *count) {   // the end-of-central-directory record
+              size_t lo = len > 22 + 65535 ? len - 22 - 65535 : 0;
+              for (size_t i = len - 22 + 1; i-- > lo;) if (zip_rd32(b + i) == 0x06054b50) {
+                  *count = zip_rd16(b + i + 10); uint32_t off = zip_rd32(b + i + 16); if (off >= len) return -EINVAL; *cd_off = off; return 0; }
+              return -EINVAL;
+          }
+          static int zip_count(const char *path) {   // how many files a save zip holds (0 when it is not readable)
+              unsigned char *b; size_t len, off; unsigned n; if (zip_load(path, &b, &len)) return 0;
+              int r = zip_find_cd(b, len, &off, &n) ? 0 : (int)n; free(b); return r;
+          }
+          static int zip_mkdirs(const char *file_path) {   // the folders above file_path
+              char t[1400]; snprintf(t, sizeof t, "%s", file_path);
+              for (char *s = t + 1; *s; s++) if (*s == '/') { *s = 0; if (mkdir(t, 0770) && errno != EEXIST) return -errno; *s = '/'; }
+              return 0;
+          }
+          static int zip_is_hex16(const char *s, size_t n) { if (n != 16) return 0; for (size_t i = 0; i < n; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f') || (s[i] >= 'A' && s[i] <= 'F'))) return 0; return 1; }
+          static int zip_is_stamp(const char *s, size_t n) {   // 20261213-160316 (an older export of this app)
+              if (n < 15) return 0; for (size_t i = 0; i < n; i++) if (!((s[i] >= '0' && s[i] <= '9') || s[i] == '-')) return 0; return 1;
+          }
+          // Unzips a save zip: the user save into out_save, the device save into out_dev (made only when the zip has one). A top folder that is a title id (or a
+          // date-time stamp) is dropped, "<title id>_device" / "<name>.device" go to the device save. Unsafe names (.., absolute) fail. *has_dev says whether out_dev was made.
+          static int zip_extract(const char *path, const char *out_save, const char *out_dev, int *has_dev, long *files, long long *bytes, char *err, int ecap) {
+              unsigned char *b; size_t len, cd; unsigned n; *has_dev = 0;
+              int r = zip_load(path, &b, &len); if (r) { snprintf(err, (size_t)ecap, "cannot read %s", path); return r; }
+              if (zip_find_cd(b, len, &cd, &n)) { free(b); snprintf(err, (size_t)ecap, "%s is not a zip file", path); return -EINVAL; }
+              mkdir(out_save, 0770);
+              for (unsigned i = 0; i < n && !r; i++) {
+                  if (cd + 46 > len || zip_rd32(b + cd) != 0x02014b50) { r = -EINVAL; snprintf(err, (size_t)ecap, "damaged zip directory"); break; }
+                  unsigned method = zip_rd16(b + cd + 10), nl = zip_rd16(b + cd + 28), xl = zip_rd16(b + cd + 30), cl = zip_rd16(b + cd + 32);
+                  uint32_t csz = zip_rd32(b + cd + 20), usz = zip_rd32(b + cd + 24), lho = zip_rd32(b + cd + 42);
+                  if (cd + 46 + nl > len || nl == 0 || nl > 600) { r = -EINVAL; snprintf(err, (size_t)ecap, "damaged zip entry"); break; }
+                  char name[620]; memcpy(name, b + cd + 46, nl); name[nl] = 0; cd += 46 + nl + xl + cl;
+                  for (char *s = name; *s; s++) if (*s == '\\') *s = '/';
+                  if (name[nl - 1] == '/') continue;   // a folder entry: the folders come with the files
+                  const char *rel = name; int dev = 0;
+                  if (rel[0] == '/' || strstr(rel, "../") || !strncmp(rel, "..", 2) || strstr(rel, "//")) { r = -EINVAL; snprintf(err, (size_t)ecap, "unsafe name in zip: %s", name); break; }
+                  const char *sl = strchr(rel, '/');
+                  if (sl) {   // the top folder
+                      size_t tl = (size_t)(sl - rel); const char *rest = sl + 1;
+                      if ((tl > 7 && (!strncmp(rel + tl - 7, "_device", 7) || !strncmp(rel + tl - 7, ".device", 7)))) { dev = 1; rel = rest; }
+                      else if (zip_is_hex16(rel, tl) || zip_is_stamp(rel, tl)) rel = rest;
+                  }
+                  if (!*rel) continue;
+                  if ((size_t)lho + 30 > len || zip_rd32(b + lho) != 0x04034b50) { r = -EINVAL; snprintf(err, (size_t)ecap, "damaged zip entry %s", name); break; }
+                  size_t ds = (size_t)lho + 30 + zip_rd16(b + lho + 26) + zip_rd16(b + lho + 28);
+                  if (ds + csz > len) { r = -EINVAL; snprintf(err, (size_t)ecap, "truncated zip entry %s", name); break; }
+                  char dst[1400]; snprintf(dst, sizeof dst, "%s/%s", dev ? out_dev : out_save, rel);
+                  if (dev && !*has_dev) { mkdir(out_dev, 0770); *has_dev = 1; }
+                  if ((r = zip_mkdirs(dst))) { snprintf(err, (size_t)ecap, "cannot create folders for %s", dst); break; }
+                  unsigned char *out = malloc(usz ? usz : 1); if (!out) { r = -ENOMEM; break; }
+                  if (method == 0 && csz == usz) memcpy(out, b + ds, usz);
+                  else if (method == 8) {
+                      z_stream z; memset(&z, 0, sizeof z);
+                      if (inflateInit2(&z, -MAX_WBITS) != Z_OK) { free(out); r = -EIO; break; }
+                      z.next_in = b + ds; z.avail_in = csz; z.next_out = out; z.avail_out = usz;
+                      int zr = inflate(&z, Z_FINISH); inflateEnd(&z);
+                      if (zr != Z_STREAM_END || z.total_out != usz) { free(out); r = -EIO; snprintf(err, (size_t)ecap, "cannot unpack %s", name); break; }
+                  } else { free(out); r = -ENOTSUP; snprintf(err, (size_t)ecap, "unsupported zip compression in %s", name); break; }
+                  FILE *o = fopen(dst, "wb");
+                  if (!o || (usz && fwrite(out, 1, usz, o) != usz)) { r = -errno ? -errno : -EIO; snprintf(err, (size_t)ecap, "cannot write %s", dst); }
+                  if (o && fclose(o) && !r) r = -EIO;
+                  free(out); if (!r) { ++*files; *bytes += usz; }
+              }
+              free(b); return r;
+          }
+          static int zip_has(const char *base) { char p[760]; snprintf(p, sizeof p, "%s.zip", base); return access(p, F_OK) == 0; }
+          ZIPEOF
+          cat > /tmp/native_patch.py <<'PYEOF2'
+          #!/usr/bin/env python3
+          """Host 2.2: modo nativo (usar a pasta do usuario no lugar) + saves em .zip.
+          Uso: native_patch.py <pasta nxnative/dm/android>. Cada troca confere que o texto existe uma unica vez; se o codigo do dev mudou, o passo falha (e nao compila errado)."""
+          import sys
+          from pathlib import Path
+
+          A = Path(sys.argv[1])
+
+          def edit(nome, trocas, fim=None):
+              p = A / nome
+              s = p.read_text()
+              for velho, novo in trocas:
+                  if s.count(velho) != 1:
+                      sys.exit(f"{nome}: trecho nao encontrado exatamente uma vez ({s.count(velho)}): {velho[:80]!r}")
+                  s = s.replace(velho, novo)
+              if fim:
+                  s += fim
+              p.write_text(s)
+
+          # ---------------- saves_android.c: export/import em .zip ----------------
+          edit('saves_android.c', [
+           ('#include <unistd.h>\n\nuint64_t dm_fs_commit_count(void);',
+            '#include <unistd.h>\n#include "zipio.h"   // saves em .zip (zlib): <TitleID>/<arquivos>\n\nuint64_t dm_fs_commit_count(void);'),
+           # o nome do export nao pode repetir um .zip que ja existe
+           ('is_dir(fin) && k < 100; k++)', '(is_dir(fin) || zip_has(fin)) && k < 100; k++)'),
+           # em vez de renomear as pastas, vira um .zip e as pastas temporarias somem
+           ('''    if (!r && dev && rename(partd, find)) { r = -errno; snprintf(err, (size_t)ecap, "%s", find); }
+              if (!r && rename(part, fin)) { r = -errno; snprintf(err, (size_t)ecap, "%s", fin); rm_tree(find); }   // the save's own folder last: once there, the export is whole''',
+            '''    if (!r) {   // the copy is whole: it becomes one <name>.zip (a hidden .zip.part first, renamed once complete)
+                  char zfin[760], zpart[780]; snprintf(zfin, sizeof zfin, "%s.zip", fin); snprintf(zpart, sizeof zpart, "%s/.%s.zip.part", g_dir, name);
+                  r = zip_make(zpart, part, dev ? partd : NULL);
+                  if (r) snprintf(err, (size_t)ecap, "%s", zpart);
+                  else if (rename(zpart, zfin)) { r = -errno; snprintf(err, (size_t)ecap, "%s", zfin); }
+                  if (r) unlink(zpart);
+                  else snprintf(fin, sizeof fin, "%s", zfin);
+                  rm_tree(part); rm_tree(partd); (void)find;
+              }'''),
+           # a lista mostra os .zip (e ainda as pastas antigas)
+           ('''        char p[1200]; struct stat st; snprintf(p, sizeof p, "%s/%s", g_dir, e->d_name);
+                  if (stat(p, &st) || !S_ISDIR(st.st_mode)) continue;''',
+            '''        char p[1200]; struct stat st; snprintf(p, sizeof p, "%s/%s", g_dir, e->d_name);
+                  if (L > 4 && !strcmp(e->d_name + L - 4, ".zip") && !stat(p, &st) && S_ISREG(st.st_mode)) {   // a save zip: listed by its name without .zip
+                      dm_save_entry *z = &out[n]; memset(z, 0, sizeof *z); memcpy(z->name, e->d_name, L - 4); z->name[L - 4] = 0;
+                      z->mtime = st.st_mtime; z->bytes = st.st_size; z->files = zip_count(p); n++; continue;
+                  }
+                  if (stat(p, &st) || !S_ISDIR(st.st_mode)) continue;'''),
+           # import: o nome pode ser um .zip ou uma pasta
+           ('''static void import_apply(const char *name, const char *req) {
+              char src[700], srcd[720], err[600] = "", bk[96] = ""; snprintf(src, sizeof src, "%s/%s", g_dir, name); snprintf(srcd, sizeof srcd, "%s.device", src);
+              if (!name[0] || strchr(name, '/') || name[0] == '.' || !is_dir(src)) { result(req, "result=error\\nerror=no save folder %s in %s", name, g_dir); return; }''',
+            '''static void import_apply_dirs(const char *name, const char *src, const char *srcd, const char *req) {   // src (and srcd, the device save) are save trees
+              char err[600] = "", bk[96] = "";
+              if (!is_dir(src)) { result(req, "result=error\\nerror=no save %s in %s", name, g_dir); return; }'''),
+           ('''static int read_request(const char *file,''',
+            '''static void import_apply(const char *name, const char *req) {   // saves/<name>.zip (a Switch-style zip) or the older saves/<name>/ folder
+              if (!name[0] || strchr(name, '/') || name[0] == '.') { result(req, "result=error\\nerror=no save %s in %s", name, g_dir); return; }
+              char src[700], srcd[720], zipp[720]; snprintf(src, sizeof src, "%s/%s", g_dir, name); snprintf(srcd, sizeof srcd, "%s.device", src); snprintf(zipp, sizeof zipp, "%s.zip", src);
+              if (!is_dir(src) && access(zipp, F_OK) == 0) {   // a zip: unpacked into hidden folders first, imported from there, and removed
+                  char us[720], usd[740], err[600] = ""; snprintf(us, sizeof us, "%s/.unzip-%s", g_dir, name); snprintf(usd, sizeof usd, "%s.device", us);
+                  rm_tree(us); rm_tree(usd);
+                  long f = 0; long long b = 0; int hd = 0; int zr = zip_extract(zipp, us, usd, &hd, &f, &b, err, sizeof err);
+                  if (zr) { rm_tree(us); rm_tree(usd); result(req, "result=error\\nerror=%s.zip could not be read: %s", name, err); return; }
+                  import_apply_dirs(name, us, usd, req);
+                  rm_tree(us); rm_tree(usd); return;
+              }
+              import_apply_dirs(name, src, srcd, req);
+          }
+          static int read_request(const char *file,'''),
+          ])
+
+          # ---------------- front_android.c: RomFS e DLC "no local" ----------------
+          edit('front_android.c', [
+           ('static void open_access_page(ANativeActivity *act, int sdk) {',
+            '''// A .link file (romfs.link, program1/romfs.link, aoc.link) holds a folder the user keeps outside the app: the launcher's native mode writes them, and the game reads its
+          // RomFS / add-on contents there in place (no copy). Returns 1 and the first line when the file is there.
+          static int read_link_file(const char *path, char *out, size_t cap) {
+              FILE *f = fopen(path, "r"); if (!f) return 0;
+              char *r = fgets(out, (int)cap, f); fclose(f); if (!r) return 0;
+              size_t n = strlen(out); while (n && (out[n - 1] == '\\n' || out[n - 1] == '\\r' || out[n - 1] == ' ')) out[--n] = 0;
+              return n > 0;
+          }
+          static void open_access_page(ANativeActivity *act, int sdk) {'''),
+           ('''    snprintf(p, sizeof p, "%s/RomFS", g_root); setenv("DM_ROMFS", p, 0);
+          ''','''    snprintf(p, sizeof p, "%s/RomFS", g_root); setenv("DM_ROMFS", p, 0);
+              { char lk[4096], lp[1100]; snprintf(lp, sizeof lp, "%s/romfs.link", g_root);   // native mode: the user's own folders, in place
+                if (read_link_file(lp, lk, sizeof lk)) { setenv("DM_ROMFS", lk, 1); LOG("[native] RomFS in place: %s", lk); }
+                snprintf(lp, sizeof lp, "%s/aoc.link", g_root);
+                if (read_link_file(lp, lk, sizeof lk)) { setenv("DM_AOC_DIR", lk, 1); LOG("[native] add-on contents in place: %s", lk); } }
+          '''),
+           ('''              snprintf(p, sizeof p, "%s/program1/%s", g_root, paths[i]);
+                        if (access(p, R_OK) != 0) {''','''              snprintf(p, sizeof p, "%s/program1/%s", g_root, paths[i]);
+                        { char lk1[4096], pl[1100]; snprintf(pl, sizeof pl, "%s/program1/romfs.link", g_root);
+                          if (i == 1 && read_link_file(pl, lk1, sizeof lk1)) continue; }   // native mode: Sonic's RomFS stays where the user keeps it
+                        if (access(p, R_OK) != 0) {'''),
+           ('''          snprintf(p, sizeof p, "%s/program1/RomFS", g_root);
+                    setenv("DM_ROMFS", p, 1);''','''          snprintf(p, sizeof p, "%s/program1/RomFS", g_root);
+                    setenv("DM_ROMFS", p, 1);
+                    { char lk2[4096], pl2[1100]; snprintf(pl2, sizeof pl2, "%s/program1/romfs.link", g_root);
+                      if (read_link_file(pl2, lk2, sizeof lk2)) { setenv("DM_ROMFS", lk2, 1); LOG("[native] Sonic RomFS in place: %s", lk2); } }'''),
+          ])
+
+          # ---------------- nsp_extract.c: prepara os modulos de uma pasta exefs ----------------
+          edit('nsp_extract.c', [], fim='''
+
+          // Native mode: the user's own extracted ExeFS folder (raw NSOs main, subsdk0, sdk) -> <mods_dir>/<name>.patched.bin (+ the tables), by the same SXMP bundle
+          // the NSP installer uses. Returns 0, or -1 with a UTF-8 message (it names the build id when the game version has no patch in the bundle).
+          int dm_setup_own_program(const uint8_t *sxmp_buf, size_t sxmp_len, const char *exefs_dir, const char *mods_dir, char *err, size_t err_cap) {
+              sxmp_table_t t;
+              if (sxmp_load(sxmp_buf, sxmp_len, &t, err, err_cap) != 0) return -1;
+              if (mkdir_p(mods_dir) != 0) {
+                  sxmp_free(&t);
+                  set_err(err, err_cap, "Failed to create directory %s: %s", mods_dir, strerror(errno));
+                  return -1;
+              }
+              static const char *const names[3] = {"main", "subsdk0", "sdk"};
+              for (int mi = 0; mi < 3; mi++) {
+                  char path[1100];
+                  snprintf(path, sizeof path, "%s/%s", exefs_dir, names[mi]);
+                  FILE *f = fopen(path, "rb");
+                  if (!f) { sxmp_free(&t); set_err(err, err_cap, "Cannot open %s: %s", path, strerror(errno)); return -1; }
+                  fseek(f, 0, SEEK_END);
+                  long sz = ftell(f);
+                  fseek(f, 0, SEEK_SET);
+                  if (sz < 0x100 || sz > (96L << 20)) { fclose(f); sxmp_free(&t); set_err(err, err_cap, "%s has an invalid size.", path); return -1; }
+                  uint8_t *buf = malloc((size_t)sz);
+                  if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+                      fclose(f); free(buf); sxmp_free(&t); set_err(err, err_cap, "Cannot read %s.", path); return -1;
+                  }
+                  fclose(f);
+                  if (memcmp(buf, "NSO0", 4) == 0 && !sxmp_find(&t, buf + 0x40)) {   // a game version the bundle does not know
+                      char hex[33];
+                      for (int k = 0; k < 16; k++) snprintf(hex + k * 2, 3, "%02x", buf[0x40 + k]);
+                      free(buf); sxmp_free(&t);
+                      set_err(err, err_cap, "This game version is not supported yet: module %s has build id %s, and the app has no patch for it.", names[mi], hex);
+                      return -1;
+                  }
+                  int rc = apply_nso_sxmp_and_write(names[mi], buf, (size_t)sz, &t, mods_dir, err, err_cap);
+                  free(buf);
+                  if (rc != 0) { sxmp_free(&t); return -1; }
+              }
+              sxmp_free(&t);
+              return 0;
+          }
+          ''')
+
+          # ---------------- nsp_extract_jni.c: ponte para o Java ----------------
+          edit('nsp_extract_jni.c', [
+           ('#include "nsp_extract.h"\n', '#include "nsp_extract.h"\n\nint dm_setup_own_program(const uint8_t *sxmp_buf, size_t sxmp_len, const char *exefs_dir, const char *mods_dir, char *err, size_t err_cap);   // nsp_extract.c\n'),
+          ], fim='''
+          __attribute__((visibility("default"))) JNIEXPORT jstring JNICALL
+          Java_org_nx2a_NspExtractor_nativeSetupOwn(
+              JNIEnv *env,
+              jclass cls,
+              jobject asset_mgr_obj,
+              jstring exefs_j,
+              jstring mods_j) {
+              (void)cls;
+              char err[512] = "";
+              if (!asset_mgr_obj || !exefs_j || !mods_j) return (*env)->NewStringUTF(env, "Invalid native setup arguments.");
+              AAssetManager *mgr = AAssetManager_fromJava(env, asset_mgr_obj);
+              const char *exefs = (*env)->GetStringUTFChars(env, exefs_j, NULL);
+              const char *mods = (*env)->GetStringUTFChars(env, mods_j, NULL);
+              int rc = -1;
+              if (!mgr || !exefs || !mods) {
+                  snprintf(err, sizeof err, "Failed to access assets or folders.");
+              } else {
+                  uint8_t *sxmp_buf = NULL;
+                  size_t sxmp_len = 0;
+                  rc = read_asset_all(mgr, "patches/sxsg_mods.bin", &sxmp_buf, &sxmp_len, err, sizeof err);
+                  if (rc == 0) {
+                      rc = dm_setup_own_program(sxmp_buf, sxmp_len, exefs, mods, err, sizeof err);
+                      free(sxmp_buf);
+                  }
+              }
+              if (exefs) (*env)->ReleaseStringUTFChars(env, exefs_j, exefs);
+              if (mods) (*env)->ReleaseStringUTFChars(env, mods_j, mods);
+              return rc == 0 ? NULL : (*env)->NewStringUTF(env, err[0] ? err : "Native setup failed.");
+          }
+          ''')
+          # ---------------- GameActivity.java: modo imersivo na gameplay (sem os botoes do Android por cima) ----------------
+          edit('java/org/nx2a/GameActivity.java', [
+           ('    private volatile Uri pendingUpdateUri;\n', '''    private volatile Uri pendingUpdateUri;
+
+              // Immersive mode: the Back/Home/Recents buttons and the status bar stay hidden (a swipe from the edge shows them for a moment).
+              @Override public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) getWindow().getDecorView().setSystemUiVisibility(
+                          android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                          | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+              }
+          '''),
+          ])
+          print("native_patch: ok")
+          PYEOF2
+          python3 /tmp/native_patch.py nxnative/dm/android
+      - name: Apply ui patch and build classes.dex
+        if: inputs.ui == 'true'
+        run: |
+          J=nxnative/dm/android/java/org/nx2a
+          cat > $J/LauncherActivity.java <<'JAVAEOF2'
+          package org.nx2a;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.Drawable;
+          import android.widget.FrameLayout;
+          import android.widget.ImageView;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.DocumentsContract;
+          import android.provider.Settings;
+          import android.text.SpannableStringBuilder;
+          import android.text.style.RelativeSizeSpan;
+          import android.widget.Toast;
+          import android.os.Bundle;
+          import android.os.ParcelFileDescriptor;
+          import android.os.StatFs;
+          import android.provider.OpenableColumns;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.Window;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** First-run NSP/XCI + prod.keys setup launcher; forwards straight to GameActivity once unpacked. */
+          public final class LauncherActivity extends Activity {
+              private static final int REQ_PICK_NSP = 1001;
+              private static final int REQ_PICK_KEYS = 1002;
+              private static final int REQ_PICK_UPDATE = 1003;
+              private static final int REQ_PICK_DLC = 1004;
+              private static final int REQ_PICK_FOLDER = 1005;   // pasta de instalacao
+              private static final int REQ_PICK_OWN = 1006;      // pasta do jogo ja extraido (modo nativo)
+              private static final int REQ_ALL_FILES = 1007;     // tela de permissao "todos os arquivos"
+              private static final String MARKER_UNPACKING = ".sxsg_unpacking";
+              private static final long REQUIRED_TOTAL_BYTES = 20_000_000_000L;
+
+              private Uri nspUri;
+              private Uri keysUri;
+              private Uri updateUri;
+              private final List<Uri> dlcUris = new ArrayList<>();
+              private volatile boolean running;
+              private int pendingFolderReq = 0;       // qual seletor de pasta abrir depois que a permissao for dada
+              private TextView defaultLocBtn;         // link "voltar ao local padrao"
+              private LinearLayout pickGroup;         // local de instalacao + seletores (somem enquanto instala, para a barra caber sem rolar)
+              private TextView modeBack;              // link "voltar" para o menu de escolha
+
+              // Cores do tema: o menu de escolha usa o azul do Sonic, a tela de instalar usa o vermelho do Shadow
+              private int cardColor = 0xA6B01818, cardStroke = 0xCCFF5A3C;
+              private int btnFill = 0xFFB8281A, btnFillStrong = 0xFFE0301E, btnBorder = 0xFFFFB020, btnText = 0xFFFFE680;
+              private int subText = 0xFFFFD9CF;
+
+              private Button pickNspBtn;
+              private Button pickKeysBtn;
+              private Button pickUpdateBtn;
+              private Button pickDlcBtn;
+              private Button unpackBtn;
+              private Button storageBtn;
+              private TextView nspLabel;
+              private TextView keysLabel;
+              private TextView updateLabel;
+              private TextView dlcLabel;
+              private ProgressBar progressBar;
+              private TextView progressLabel;
+              private TextView errorLabel;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  requestWindowFeature(Window.FEATURE_NO_TITLE);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+
+                  File root = dataRoot();
+                  if (isDataReady(root)) {
+                      NspExtractor.nativeSyncShaders(getAssets(), root.getAbsolutePath());
+                      launchGame();
+                      return;
+                  }
+                  buildModeMenu();
+              }
+
+              private File dataRoot() { return GameStorage.selected(this); }
+
+              /** Modo imersivo: esconde os botoes Voltar/Home/Recentes e a barra de status (voltam so com um deslize da borda). */
+              private void hideSystemBars() {
+                  getWindow().getDecorView().setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+              }
+
+              @Override public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) hideSystemBars();   // ao voltar de um seletor/permissao as barras somem de novo
+              }
+
+              private void updateStorageLabel() {
+                  storageBtn.setText("Install location (tap to change): " + GameStorage.label(this, dataRoot()));
+                  if (defaultLocBtn != null) defaultLocBtn.setVisibility(GameStorage.isCustom(this, dataRoot()) ? View.VISIBLE : View.GONE);
+              }
+
+              /** Pede a permissao "todos os arquivos" (se faltar) e depois abre o app Arquivos para escolher uma pasta. */
+              private void chooseFolder(int requestCode) {
+                  if (running) return;
+                  if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                      pendingFolderReq = requestCode;                        // lembra o que fazer quando voltar da tela de permissao
+                      Toast.makeText(this, "Allow \"All files access\" for this app, then come back.", Toast.LENGTH_LONG).show();
+                      try {
+                          startActivityForResult(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                  Uri.parse("package:" + getPackageName())), REQ_ALL_FILES);
+                      } catch (Exception e) {
+                          startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), REQ_ALL_FILES);
+                      }
+                      return;
+                  }
+                  try {
+                      startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), requestCode);   // abre o app Arquivos
+                  } catch (Exception e) {
+                      showError("No file manager found to choose a folder.");
+                  }
+              }
+
+              /** Converte o id de documento do seletor (primary:Pasta/Sub, XXXX-XXXX:Pasta, raw:/caminho) em caminho real. */
+              private static String documentPath(String id) {
+                  if (id == null) return null;
+                  String path;
+                  if (id.startsWith("raw:")) {
+                      path = id.substring(4);
+                  } else {
+                      int c = id.indexOf(':');
+                      if (c < 0) return null;
+                      String vol = id.substring(0, c), rel = id.substring(c + 1);
+                      File base = "primary".equalsIgnoreCase(vol) ? Environment.getExternalStorageDirectory() : new File("/storage/" + vol);
+                      path = rel.isEmpty() ? base.getPath() : new File(base, rel).getPath();
+                  }
+                  return new File(path).isDirectory() ? path : null;
+              }
+
+              /** Usa a pasta escolhida como local de instalacao (cria uma subpasta propria dentro dela). */
+              private void applyInstallFolder(Uri tree) {
+                  String real = documentPath(DocumentsContract.getTreeDocumentId(tree));
+                  if (real == null) { showError("Could not read that folder's path. Pick a folder on internal storage or an SD card."); return; }
+                  File dir = new File(real, "Sonic X Shadow Generations");
+                  if (!dir.isDirectory() && !dir.mkdirs()) { showError("Could not create a folder inside it. Pick another folder."); return; }
+                  if (!GameStorage.selectCustom(this, dir)) { showError("This folder is not writable. Pick another folder."); return; }
+                  errorLabel.setVisibility(View.GONE);
+                  updateStorageLabel();
+                  if (isDataReady(dir)) launchGame();
+              }
+
+              /** Le o texto de um arquivinho (o caminho guardado em um .link); null se nao existir. */
+              private static String readText(File f) {
+                  try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                      byte[] b = new byte[(int) Math.min(f.length(), 4096)];
+                      int n = in.read(b);
+                      return n > 0 ? new String(b, 0, n, "UTF-8").trim() : null;
+                  } catch (IOException e) { return null; }
+              }
+
+              private static void writeText(File f, String text) throws IOException {
+                  try (FileOutputStream out = new FileOutputStream(f)) { out.write(text.getBytes("UTF-8")); }
+              }
+
+              /** O arquivo do RomFS existe? Primeiro olha o romfs.link (pasta do usuario, "no local"); sem link, a pasta RomFS do app. */
+              private static boolean romfsHas(File base, String rel) {
+                  File link = new File(base, "romfs.link");
+                  if (link.isFile()) {
+                      String p = readText(link);
+                      return p != null && new File(p, rel).isFile();
+                  }
+                  File f = new File(base, "RomFS/" + rel);
+                  return f.isFile() && f.length() > 0L;
+              }
+
+              static boolean isDataReady(File dir) {
+                  if (dir == null || new File(dir, MARKER_UNPACKING).exists()) return false;
+                  final String[] required = {
+                      "mods/main.patched.bin",
+                      "mods/subsdk0.patched.bin",
+                      "mods/sdk.patched.bin",
+                      "shaders.dmsv",
+                  };
+                  final String[] requiredSonic = {
+                      "program1/mods/main.patched.bin",
+                      "program1/mods/subsdk0.patched.bin",
+                      "program1/mods/sdk.patched.bin",
+                      "program1/shaders.dmsv",
+                  };
+                  for (String rel : required) {
+                      File f = new File(dir, rel);
+                      if (!f.isFile() || f.length() <= 0L) return false;
+                  }
+                  if (!romfsHas(dir, "raw/NeedleShader.pac")) return false;
+                  if (new File(dir, "native_shadow_only").exists()) return true;   // modo nativo so com o Shadow: o Sonic nao e exigido
+                  for (String rel : requiredSonic) {
+                      File f = new File(dir, rel);
+                      if (!f.isFile() || f.length() <= 0L) return false;
+                  }
+                  return romfsHas(new File(dir, "program1"), "raw/#ActionCommon.ar.00");
+              }
+
+              private void launchGame() {
+                  Intent intent = new Intent(this, GameActivity.class);
+                  intent.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                  startActivity(intent);
+                  overridePendingTransition(0, 0);
+                  finish();
+              }
+
+              private int dp(int v) {
+                  return Math.round(TypedValue.applyDimension(
+                          TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+              }
+
+              /** Botao octogonal (cantos cortados) no estilo do menu do port: fundo vermelho-laranja e borda amarela. */
+              private final class ChamferDrawable extends Drawable {
+                  private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);    // pincel do preenchimento
+                  private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);  // pincel da borda
+                  private final Path path = new Path();                           // contorno do octogono
+                  private final float cut;                                        // tamanho do canto cortado
+
+                  ChamferDrawable(int fillColor, int strokeColor) {
+                      fill.setColor(fillColor);
+                      fill.setStyle(Paint.Style.FILL);
+                      stroke.setColor(strokeColor);
+                      stroke.setStyle(Paint.Style.STROKE);
+                      stroke.setStrokeWidth(dp(2));
+                      cut = dp(9);
+                  }
+
+                  @Override public void draw(Canvas c) {
+                      float i = stroke.getStrokeWidth() / 2f;                      // margem para a borda nao ser cortada
+                      float l = getBounds().left + i, t = getBounds().top + i, r = getBounds().right - i, b = getBounds().bottom - i;
+                      path.reset();
+                      path.moveTo(l + cut, t);  path.lineTo(r - cut, t);           // topo
+                      path.lineTo(r, t + cut);  path.lineTo(r, b - cut);           // direita
+                      path.lineTo(r - cut, b);  path.lineTo(l + cut, b);           // base
+                      path.lineTo(l, b - cut);  path.lineTo(l, t + cut);           // esquerda
+                      path.close();
+                      c.drawPath(path, fill);
+                      c.drawPath(path, stroke);
+                  }
+                  @Override public void setAlpha(int a) { fill.setAlpha(a); stroke.setAlpha(a); }
+                  @Override public void setColorFilter(android.graphics.ColorFilter f) { fill.setColorFilter(f); }
+                  @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+              }
+
+              /** Fundo levemente desfocado: le a imagem em ~640 px de largura e aplica um desfoque de caixa suave (so o suficiente para o foco ficar no painel). */
+              private Bitmap loadBlurredBackground() {
+                  try {
+                      // 1a leitura: so descobre o tamanho original da imagem
+                      BitmapFactory.Options b = new BitmapFactory.Options();
+                      b.inJustDecodeBounds = true;
+                      InputStream in0 = getAssets().open("launcher_bg.jpg");
+                      BitmapFactory.decodeStream(in0, null, b);
+                      in0.close();
+                      int sample = 1;
+                      while (b.outWidth / (sample * 2) >= 640) sample *= 2;   // reduz ate ficar perto de 640 px de largura
+                      // 2a leitura: a imagem de verdade, ja reduzida
+                      BitmapFactory.Options o = new BitmapFactory.Options();
+                      o.inSampleSize = sample;
+                      InputStream in = getAssets().open("launcher_bg.jpg");
+                      Bitmap src = BitmapFactory.decodeStream(in, null, o);
+                      in.close();
+                      if (src == null) return null;
+                      Bitmap bmp = src.copy(Bitmap.Config.ARGB_8888, true);
+                      int w = bmp.getWidth(), h = bmp.getHeight();
+                      int[] px = new int[w * h];
+                      bmp.getPixels(px, 0, w, 0, 0, w, h);
+                      int r = Math.max(2, w / 200);               // raio do desfoque: pequeno = ainda da para reconhecer a arte
+                      for (int pass = 0; pass < 2; pass++) {      // 2 passadas deixam o desfoque macio (parecido com gaussiano)
+                          boxBlur(px, w, h, r, true);             // horizontal
+                          boxBlur(px, w, h, r, false);            // vertical
+                      }
+                      bmp.setPixels(px, 0, w, 0, 0, w, h);
+                      return bmp;
+                  } catch (Throwable t) {
+                      return null;   // sem imagem: mantem o fundo escuro simples
+                  }
+              }
+
+              /** Desfoque de caixa em uma direcao (media movel), em cima do vetor de pixels. */
+              private static void boxBlur(int[] px, int w, int h, int r, boolean horizontal) {
+                  int len = horizontal ? w : h;                   // tamanho de cada linha (ou coluna)
+                  int lines = horizontal ? h : w;                 // quantas linhas (ou colunas)
+                  int[] line = new int[len];
+                  int win = 2 * r + 1;                            // largura da janela da media
+                  for (int k = 0; k < lines; k++) {
+                      for (int i = 0; i < len; i++) line[i] = horizontal ? px[k * w + i] : px[i * w + k];
+                      long sa = 0, sr = 0, sg = 0, sb = 0;
+                      for (int i = -r; i <= r; i++) {             // soma inicial (bordas repetem o pixel da ponta)
+                          int c = line[Math.min(len - 1, Math.max(0, i))];
+                          sa += c >>> 24; sr += (c >> 16) & 255; sg += (c >> 8) & 255; sb += c & 255;
+                      }
+                      for (int i = 0; i < len; i++) {
+                          int out = ((int) (sa / win) << 24) | ((int) (sr / win) << 16) | ((int) (sg / win) << 8) | (int) (sb / win);
+                          if (horizontal) px[k * w + i] = out; else px[i * w + k] = out;
+                          int add = line[Math.min(len - 1, i + r + 1)];        // pixel que entra na janela
+                          int del = line[Math.max(0, i - r)];                  // pixel que sai da janela
+                          sa += (add >>> 24) - (del >>> 24);
+                          sr += ((add >> 16) & 255) - ((del >> 16) & 255);
+                          sg += ((add >> 8) & 255) - ((del >> 8) & 255);
+                          sb += (add & 255) - (del & 255);
+                      }
+                  }
+              }
+
+              private Button makeButton(String text, int bgColor) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setTextColor(btnText);                    // cor do texto do tema atual
+                  b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                  b.setTypeface(Typeface.DEFAULT_BOLD);
+                  // Todos os botoes ficam vermelho-laranja com borda amarela-laranja; o botao principal e um pouco mais forte
+                  int fillColor = bgColor == 0xFF1E78FF ? btnFillStrong : btnFill;
+                  b.setBackground(new ChamferDrawable(fillColor, btnBorder));
+                  b.setStateListAnimator(null);               // tira a sombra padrao do botao
+                  b.setPadding(dp(16), dp(7), dp(16), dp(7));
+                  return b;
+              }
+
+              private FrameLayout screenRoot;
+              private LinearLayout screenOuter;
+              private ScrollView screenScroll;
+
+              private void setThemeRed() {   // tema do Shadow (tela de instalar)
+                  cardColor = 0xA6B01818; cardStroke = 0xCCFF5A3C;
+                  btnFill = 0xFFB8281A; btnFillStrong = 0xFFE0301E; btnBorder = 0xFFFFB020; btnText = 0xFFFFE680; subText = 0xFFFFD9CF;
+              }
+
+              private void setThemeBlue() {   // tema do Sonic (menu de escolha): azul, borda dourada de anel, texto branco
+                  cardColor = 0xA61048B0; cardStroke = 0xCC5AAAFF;
+                  btnFill = 0xFF1B5FD1; btnFillStrong = 0xFF2A78F0; btnBorder = 0xFFFFD23C; btnText = 0xFFFFFFFF; subText = 0xFFD6E8FF;
+              }
+
+              /** Monta o fundo desfocado e o painel (card) centralizado; devolve o card para receber os itens. */
+              private LinearLayout beginScreen() {
+                  screenRoot = new FrameLayout(this);
+                  screenRoot.setBackgroundColor(0xFF0E1117);
+                  Bitmap bgBmp = loadBlurredBackground();
+                  if (bgBmp != null) {
+                      ImageView bg = new ImageView(this);
+                      bg.setImageBitmap(bgBmp);
+                      bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                      screenRoot.addView(bg, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                      View dim = new View(this);
+                      dim.setBackgroundColor(0x40000000);   // escurece so um pouco (25%) para o texto ficar legivel
+                      screenRoot.addView(dim, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                  }
+                  screenScroll = new ScrollView(this);
+                  screenScroll.setFillViewport(true);
+                  screenScroll.setVerticalScrollBarEnabled(false);          // sem barra de rolagem
+                  screenScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);   // e sem o "puxar" quando tudo cabe                       // o conteudo fica centralizado na altura quando cabe
+
+                  screenOuter = new LinearLayout(this);
+                  screenOuter.setOrientation(LinearLayout.VERTICAL);
+                  screenOuter.setGravity(Gravity.CENTER);                   // centro (altura e largura)
+                  screenOuter.setPadding(dp(20), dp(14), dp(20), dp(14));
+
+                  LinearLayout card = new LinearLayout(this);
+                  card.setOrientation(LinearLayout.VERTICAL);
+                  GradientDrawable cardBg = new GradientDrawable();
+                  cardBg.setColor(cardColor);           // cor transparente do tema (A6 = ~65% opaco)
+                  cardBg.setCornerRadius(dp(22));       // bordas bem arredondadas
+                  cardBg.setStroke(dp(2), cardStroke);
+                  card.setBackground(cardBg);
+                  card.setPadding(dp(24), dp(14), dp(24), dp(14));
+                  // largura: ate 860 dp, mas nunca mais que a tela menos as margens
+                  int screenDp = Math.round(getResources().getDisplayMetrics().widthPixels / getResources().getDisplayMetrics().density);
+                  int widthDp = Math.min(860, screenDp - 40);
+                  card.setLayoutParams(new LinearLayout.LayoutParams(dp(widthDp), LinearLayout.LayoutParams.WRAP_CONTENT));
+                  return card;
+              }
+
+              private void endScreen(LinearLayout card) {
+                  screenOuter.addView(card);
+                  screenScroll.addView(screenOuter);
+                  screenRoot.addView(screenScroll, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                  setContentView(screenRoot);
+              }
+
+              /** Botao grande do menu de escolha: titulo em negrito + descricao menor embaixo. */
+              private Button makeChoice(String title, String desc) {
+                  Button b = makeButton("", 0xFF1E78FF);
+                  SpannableStringBuilder sb = new SpannableStringBuilder(title + "\n" + desc);
+                  sb.setSpan(new RelativeSizeSpan(0.78f), title.length() + 1, sb.length(), 0);   // descricao menor
+                  b.setText(sb);
+                  b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+                  b.setPadding(dp(18), dp(12), dp(18), dp(12));
+                  return b;
+              }
+
+              /** Primeira tela: escolher entre usar os proprios arquivos (nativo) ou instalar pelo app. */
+              private void buildModeMenu() {
+                  setThemeBlue();
+                  LinearLayout card = beginScreen();
+
+                  TextView title = new TextView(this);
+                  title.setText("Sonic X Shadow Generations");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+                  title.setTypeface(Typeface.DEFAULT_BOLD);
+                  card.addView(title);
+
+                  TextView subtitle = new TextView(this);
+                  subtitle.setText("How do you want to set up the game?");
+                  subtitle.setTextColor(subText);
+                  subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                  subtitle.setPadding(0, dp(4), 0, dp(12));
+                  card.addView(subtitle);
+
+                  Button own = makeChoice("Use my own files (native)",
+                          "Play straight from your already extracted game folder, no copy. Saves space.");
+                  own.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { chooseFolder(REQ_PICK_OWN); }
+                  });
+                  card.addView(own, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                  Button inApp = makeChoice("Install from NSP / XCI",
+                          "Pick your game dump and prod.keys and the app unpacks everything for you.");
+                  inApp.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { buildUi(); }
+                  });
+                  LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  lp2.topMargin = dp(10);
+                  card.addView(inApp, lp2);
+
+                  errorLabel = new TextView(this);
+                  errorLabel.setTextColor(0xFFFFE680);
+                  errorLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                  errorLabel.setPadding(0, dp(8), 0, 0);
+                  errorLabel.setVisibility(View.GONE);
+                  card.addView(errorLabel);
+                  endScreen(card);
+              }
+
+              /** Modo nativo: usa a pasta ja extraida do usuario no lugar. So os modulos pequenos (exefs) sao preparados; o RomFS fica onde esta (romfs.link). */
+              private void applyOwnFolder(Uri tree) {
+                  String real = documentPath(DocumentsContract.getTreeDocumentId(tree));
+                  if (real == null) { showError("Could not read that folder's path."); return; }
+                  final File folder = new File(real);
+                  File r0 = dataRoot();
+                  if (r0 == null && GameStorage.useDefault(this)) r0 = dataRoot();   // o local escolhido antes sumiu: usa o padrao do app
+                  final File root = r0;
+                  if (root == null || (!root.isDirectory() && !root.mkdirs()) || !root.canWrite()) {
+                      showError("The install location is not writable. Open \"Install from NSP / XCI\" and pick a location first.");
+                      return;
+                  }
+                  // O que precisa existir na pasta do usuario
+                  String missing = null;
+                  for (String rel : new String[]{"exefs/main", "exefs/subsdk0", "exefs/sdk", "romfs/raw/NeedleShader.pac"}) {
+                      if (!new File(folder, rel).isFile()) { missing = rel; break; }
+                  }
+                  if (missing != null) {
+                      showError("This folder is missing \"" + missing + "\". Pick the extracted game folder (it has exefs and romfs inside).");
+                      return;
+                  }
+                  final boolean hasSonic = new File(folder, "program1/exefs/main").isFile()
+                          && new File(folder, "program1/romfs/raw/#ActionCommon.ar.00").isFile();
+                  errorLabel.setTextColor(0xFFFFFFFF);
+                  showError("Preparing your files...");
+                  new Thread(new Runnable() {
+                      @Override public void run() {
+                          String err = null;
+                          try {
+                              new File(root, "program1").mkdirs();
+                              // 1) modulos do Shadow (pequenos): patches do app aplicados ao codigo original do usuario
+                              err = NspExtractor.nativeSetupOwn(getAssets(), new File(folder, "exefs").getPath(), new File(root, "mods").getPath());
+                              // 2) modulos do Sonic, se a pasta tiver
+                              if (err == null && hasSonic) {
+                                  err = NspExtractor.nativeSetupOwn(getAssets(), new File(folder, "program1/exefs").getPath(),
+                                          new File(root, "program1/mods").getPath());
+                              }
+                              // 3) shaders do app
+                              if (err == null) {
+                                  String sh = NspExtractor.nativeSyncShaders(getAssets(), root.getPath());
+                                  if (!"OK".equals(sh)) err = sh;
+                              }
+                              // 4) os "links": o jogo le o RomFS (e as DLCs) direto da pasta do usuario
+                              if (err == null) {
+                                  writeText(new File(root, "romfs.link"), new File(folder, "romfs").getPath());
+                                  File flag = new File(root, "native_shadow_only");
+                                  File link1 = new File(root, "program1/romfs.link");
+                                  if (hasSonic) {
+                                      writeText(link1, new File(folder, "program1/romfs").getPath());
+                                      flag.delete();
+                                  } else {
+                                      link1.delete();
+                                      writeText(flag, "1");
+                                  }
+                                  File aoc = new File(folder, "aoc");
+                                  File aocLink = new File(root, "aoc.link");
+                                  if (aoc.isDirectory()) writeText(aocLink, aoc.getPath()); else aocLink.delete();
+                                  File env = new File(root, "env.txt");
+                                  if (!env.exists()) writeText(env, "DM_LANG=en-US\n");
+                              }
+                          } catch (Exception e) {
+                              err = e.getMessage() != null ? e.getMessage() : e.toString();
+                          }
+                          final String fe = err;
+                          runOnUiThread(new Runnable() {
+                              @Override public void run() {
+                                  if (fe != null) { errorLabel.setTextColor(0xFFFFE680); showError(fe); }
+                                  else if (isDataReady(root)) launchGame();
+                                  else showError("Setup finished, but some files are still missing.");
+                              }
+                          });
+                      }
+                  }, "sxsg-own-setup").start();
+              }
+
+              private void buildUi() {
+                  setThemeRed();
+                  LinearLayout card = beginScreen();
+
+                  TextView title = new TextView(this);
+                  title.setText("Sonic X Shadow Generations");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+                  title.setTypeface(Typeface.DEFAULT_BOLD);
+                  card.addView(title);
+
+                  TextView subtitle = new TextView(this);
+                  subtitle.setText("First launch: select your .nsp or .xci game dump and prod.keys");
+                  subtitle.setTextColor(subText);
+                  subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                  subtitle.setPadding(0, dp(2), 0, dp(8));
+                  card.addView(subtitle);
+
+                  pickGroup = new LinearLayout(this);
+                  pickGroup.setOrientation(LinearLayout.VERTICAL);
+                  storageBtn = makeButton("", 0xFF28354A);
+                  storageBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                  storageBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { chooseFolder(REQ_PICK_FOLDER); }
+                  });
+                  pickGroup.addView(storageBtn, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                  defaultLocBtn = new TextView(this);   // um link pequeno, nao um botao colado nos outros
+                  defaultLocBtn.setText("\u21BA Use the app's default location");
+                  defaultLocBtn.setTextColor(subText);
+                  defaultLocBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                  defaultLocBtn.setPaintFlags(defaultLocBtn.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+                  defaultLocBtn.setPadding(dp(4), dp(8), dp(4), dp(8));
+                  defaultLocBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (running) return;
+                          if (GameStorage.useDefault(LauncherActivity.this)) { errorLabel.setVisibility(View.GONE); updateStorageLabel(); }
+                      }
+                  });
+                  LinearLayout.LayoutParams defLp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  defLp.topMargin = dp(2);
+                  defLp.bottomMargin = dp(10);   // espaco antes do "Select NSP / XCI"
+                  pickGroup.addView(defaultLocBtn, defLp);
+                  updateStorageLabel();
+
+                  // Row 1: Select NSP
+                  LinearLayout r1 = new LinearLayout(this);
+                  r1.setOrientation(LinearLayout.HORIZONTAL);
+                  r1.setGravity(Gravity.CENTER_VERTICAL);
+                  pickNspBtn = makeButton("Select NSP / XCI", 0xFF28354A);
+                  pickNspBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { openPicker(REQ_PICK_NSP, false); }
+                  });
+                  nspLabel = new TextView(this);
+                  nspLabel.setText("No file selected");
+                  nspLabel.setTextColor(0xFFFFFFFF);
+                  nspLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                  nspLabel.setPadding(dp(14), 0, 0, 0);
+                  r1.addView(pickNspBtn, new LinearLayout.LayoutParams(dp(210), LinearLayout.LayoutParams.WRAP_CONTENT));   // coluna de botoes alinhada
+                  r1.addView(nspLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  pickGroup.addView(r1);
+
+                  // Row 2: Select prod.keys
+                  LinearLayout r2 = new LinearLayout(this);
+                  r2.setOrientation(LinearLayout.HORIZONTAL);
+                  r2.setGravity(Gravity.CENTER_VERTICAL);
+                  r2.setPadding(0, dp(6), 0, dp(6));
+                  pickKeysBtn = makeButton("Select prod.keys", 0xFF28354A);
+                  pickKeysBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { openPicker(REQ_PICK_KEYS, false); }
+                  });
+                  keysLabel = new TextView(this);
+                  keysLabel.setText("No file selected");
+                  keysLabel.setTextColor(0xFFFFFFFF);
+                  keysLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                  keysLabel.setPadding(dp(14), 0, 0, 0);
+                  r2.addView(pickKeysBtn, new LinearLayout.LayoutParams(dp(210), LinearLayout.LayoutParams.WRAP_CONTENT));   // coluna de botoes alinhada
+                  r2.addView(keysLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  pickGroup.addView(r2);
+
+                  // Row 3: Select Update (optional)
+                  LinearLayout r3 = new LinearLayout(this);
+                  r3.setOrientation(LinearLayout.HORIZONTAL);
+                  r3.setGravity(Gravity.CENTER_VERTICAL);
+                  r3.setPadding(0, 0, 0, dp(6));
+                  pickUpdateBtn = makeButton("Update (optional)", 0xFF28354A);
+                  pickUpdateBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { openPicker(REQ_PICK_UPDATE, false); }
+                  });
+                  updateLabel = new TextView(this);
+                  updateLabel.setText("None");
+                  updateLabel.setTextColor(0xFFFFD9CF);
+                  updateLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                  updateLabel.setPadding(dp(14), 0, 0, 0);
+                  r3.addView(pickUpdateBtn, new LinearLayout.LayoutParams(dp(210), LinearLayout.LayoutParams.WRAP_CONTENT));   // coluna de botoes alinhada
+                  r3.addView(updateLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  pickGroup.addView(r3);
+
+                  // Row 4: Select DLC (optional, multi-select)
+                  LinearLayout r4 = new LinearLayout(this);
+                  r4.setOrientation(LinearLayout.HORIZONTAL);
+                  r4.setGravity(Gravity.CENTER_VERTICAL);
+                  r4.setPadding(0, 0, 0, dp(10));
+                  pickDlcBtn = makeButton("DLC (optional)", 0xFF28354A);
+                  pickDlcBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { openPicker(REQ_PICK_DLC, true); }
+                  });
+                  dlcLabel = new TextView(this);
+                  dlcLabel.setText("None");
+                  dlcLabel.setTextColor(0xFFFFD9CF);
+                  dlcLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                  dlcLabel.setPadding(dp(14), 0, 0, 0);
+                  r4.addView(pickDlcBtn, new LinearLayout.LayoutParams(dp(210), LinearLayout.LayoutParams.WRAP_CONTENT));   // coluna de botoes alinhada
+                  r4.addView(dlcLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  pickGroup.addView(r4);
+
+                  card.addView(pickGroup);
+
+                  // Action button: Unpack
+                  unpackBtn = makeButton("Unpack", 0xFF1E78FF);
+                  unpackBtn.setEnabled(false);
+                  unpackBtn.setAlpha(0.45f);
+                  unpackBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { startUnpack(); }
+                  });
+                  card.addView(unpackBtn, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                  progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  progressBar.setMax(1000);
+                  progressBar.setProgress(0);
+                  progressBar.setVisibility(View.GONE);
+                  LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  pbLp.topMargin = dp(8);
+                  card.addView(progressBar, pbLp);
+
+                  progressLabel = new TextView(this);
+                  progressLabel.setTextColor(btnText);
+                  progressLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                  progressLabel.setPadding(0, dp(4), 0, 0);
+                  progressLabel.setVisibility(View.GONE);
+                  card.addView(progressLabel);
+
+                  errorLabel = new TextView(this);
+                  errorLabel.setTextColor(0xFFFF7B7B);
+                  errorLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                  errorLabel.setPadding(0, dp(6), 0, 0);
+                  errorLabel.setVisibility(View.GONE);
+                  card.addView(errorLabel);
+
+                  // Link para voltar ao menu de escolha
+                  modeBack = new TextView(this);
+                  modeBack.setText("\u2039 Back");
+                  modeBack.setTextColor(subText);
+                  modeBack.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                  modeBack.setPadding(0, dp(8), 0, 0);
+                  modeBack.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { if (!running) buildModeMenu(); }
+                  });
+                  card.addView(modeBack);
+                  endScreen(card);
+              }
+
+              private void openPicker(int requestCode, boolean allowMultiple) {
+                  if (running) return;
+                  Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  intent.addCategory(Intent.CATEGORY_OPENABLE);
+                  intent.setType("*/*");
+                  if (allowMultiple) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                  startActivityForResult(intent, requestCode);
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_ALL_FILES) {                       // voltou da tela de permissao
+                      int again = pendingFolderReq; pendingFolderReq = 0;
+                      if (again != 0) {
+                          if (Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()) chooseFolder(again);
+                          else showError("\"All files access\" was not allowed, so a custom folder cannot be used.");
+                      }
+                      return;
+                  }
+                  if (resultCode != RESULT_OK || data == null) return;
+                  if (requestCode == REQ_PICK_FOLDER && data.getData() != null) { applyInstallFolder(data.getData()); return; }
+                  if (requestCode == REQ_PICK_OWN && data.getData() != null) { applyOwnFolder(data.getData()); return; }
+                  if (requestCode == REQ_PICK_DLC) {
+                      dlcUris.clear();
+                      if (data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                          for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                              Uri u = data.getClipData().getItemAt(i).getUri();
+                              if (u != null) dlcUris.add(u);
+                          }
+                      } else if (data.getData() != null) {
+                          dlcUris.add(data.getData());
+                      }
+                      if (dlcUris.isEmpty()) {
+                          dlcLabel.setText("None");
+                      } else if (dlcUris.size() == 1) {
+                          dlcLabel.setText(displayName(dlcUris.get(0)));
+                      } else {
+                          dlcLabel.setText(dlcUris.size() + " DLC file(s) selected");
+                      }
+                      errorLabel.setVisibility(View.GONE);
+                      updateButtons();
+                      return;
+                  }
+                  if (data.getData() == null) return;
+                  Uri uri = data.getData();
+                  String name = displayName(uri);
+                  if (requestCode == REQ_PICK_NSP) {
+                      nspUri = uri;
+                      nspLabel.setText(name);
+                  } else if (requestCode == REQ_PICK_KEYS) {
+                      keysUri = uri;
+                      keysLabel.setText(name);
+                  } else if (requestCode == REQ_PICK_UPDATE) {
+                      updateUri = uri;
+                      updateLabel.setText(name);
+                  }
+                  errorLabel.setVisibility(View.GONE);
+                  updateButtons();
+              }
+
+              private String displayName(Uri uri) {
+                  String name = null;
+                  long size = -1;
+                  Cursor c = null;
+                  try {
+                      c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null);
+                      if (c != null && c.moveToFirst()) {
+                          int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          int si = c.getColumnIndex(OpenableColumns.SIZE);
+                          if (ni >= 0) name = c.getString(ni);
+                          if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+                      }
+                  } catch (RuntimeException ignored) {
+                  } finally {
+                      if (c != null) c.close();
+                  }
+                  if (name == null) name = uri.getLastPathSegment();
+                  if (name == null) name = "selected";
+                  if (size > 0) {
+                      double gb = size / (1024.0 * 1024.0 * 1024.0);
+                      if (gb >= 0.1) return String.format("%s (%.2f GB)", name, gb);
+                      return String.format("%s (%.1f KB)", name, size / 1024.0);
+                  }
+                  return name;
+              }
+
+              private void updateButtons() {
+                  boolean ready = !running && nspUri != null && keysUri != null;
+                  if (pickGroup != null) pickGroup.setVisibility(running ? View.GONE : View.VISIBLE);   // instalando: so a barra de progresso aparece
+                  if (modeBack != null) modeBack.setVisibility(running ? View.GONE : View.VISIBLE);
+                  storageBtn.setEnabled(!running);
+                  if (defaultLocBtn != null) defaultLocBtn.setEnabled(!running);
+                  pickNspBtn.setEnabled(!running);
+                  pickKeysBtn.setEnabled(!running);
+                  if (pickUpdateBtn != null) pickUpdateBtn.setEnabled(!running);
+                  if (pickDlcBtn != null) pickDlcBtn.setEnabled(!running);
+                  unpackBtn.setEnabled(ready);
+                  unpackBtn.setAlpha(ready ? 1.0f : 0.45f);
+              }
+
+              private static long folderSize(File f) {
+                  if (f == null || !f.exists()) return 0L;
+                  if (f.isFile()) return f.length();
+                  long total = 0L;
+                  File[] kids = f.listFiles();
+                  if (kids != null) {
+                      for (File k : kids) total += folderSize(k);
+                  }
+                  return total;
+              }
+
+              private void startUnpack() {
+                  if (running || nspUri == null || keysUri == null) return;
+                  final File root = dataRoot();
+                  if (root == null || (!root.isDirectory() && !root.mkdirs()) || !root.canWrite()) {
+                      showError("Selected storage is unavailable or not writable. Select a mounted device.");
+                      return;
+                  }
+
+                  // Check available space (accounting for any files already unpacked from a prior partial run)
+                  try {
+                      StatFs sf = new StatFs(root.getAbsolutePath());
+                      long avail = sf.getAvailableBytes();
+                      long existing = folderSize(new File(root, "RomFS"))
+                              + folderSize(new File(root, "mods"))
+                              + folderSize(new File(root, "program1"))
+                              + folderSize(new File(root, "shaders.dmsv"));
+                      if (avail + existing < REQUIRED_TOTAL_BYTES) {
+                          showError(String.format(
+                                  "Not enough free space: %.1f GB available, about %.1f GB required.",
+                                  avail / (1024.0 * 1024.0 * 1024.0),
+                                  (REQUIRED_TOTAL_BYTES - existing) / (1024.0 * 1024.0 * 1024.0)));
+                          return;
+                      }
+                  } catch (RuntimeException ignored) {
+                  }
+
+                  // Persist even the default choice before writing any files. Otherwise a
+                  // later change in Android's volume order could select a different root.
+                  if (!GameStorage.select(this, root)) {
+                      showError("Could not save the selected storage. Check that it is still mounted.");
+                      return;
+                  }
+                  running = true;
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  updateButtons();
+                  errorLabel.setVisibility(View.GONE);
+                  progressBar.setVisibility(View.VISIBLE);
+                  progressBar.setProgress(0);
+                  progressLabel.setVisibility(View.VISIBLE);
+                  progressLabel.setText("Preparing to unpack...");
+
+                  final Uri pickedNsp = nspUri;
+                  final Uri pickedKeys = keysUri;
+                  final Uri pickedUpdate = updateUri;
+                  final List<Uri> pickedDlcs = new ArrayList<>(dlcUris);
+
+                  new Thread(new Runnable() {
+                      @Override public void run() {
+                          String errorMsg = null;
+                          ParcelFileDescriptor pfd = null;
+                          ParcelFileDescriptor upfd = null;
+                          try {
+                              File marker = new File(root, MARKER_UNPACKING);
+                              try (FileOutputStream fos = new FileOutputStream(marker)) {
+                                  fos.write('1');
+                              }
+
+                              byte[] keysBytes = readKeys(pickedKeys);
+                              try (FileOutputStream kfos = new FileOutputStream(new File(root, "prod.keys"))) {
+                                  kfos.write(keysBytes);
+                              } catch (IOException ignored) {
+                              }
+                              pfd = getContentResolver().openFileDescriptor(pickedNsp, "r");
+                              if (pfd == null) throw new IOException("Failed to open the NSP/XCI file.");
+
+                              NspExtractor.Progress prog = new NspExtractor.Progress() {
+                                  private long lastUiMs = 0L;
+                                  @Override
+                                  public void onProgress(final String stage, final long doneBytes, final long totalBytes,
+                                                         final int doneFiles, final int totalFiles) {
+                                      long now = System.currentTimeMillis();
+                                      if (doneBytes < totalBytes && now - lastUiMs < 120L) return;
+                                      lastUiMs = now;
+                                      final int pct = (totalBytes > 0)
+                                              ? (int) Math.min(1000L, (doneBytes * 1000L) / totalBytes)
+                                              : 0;
+                                      final String msg;
+                                      if (totalBytes > (100L << 20)) {
+                                          msg = String.format("%s — %d/%d files (%.2f / %.2f GB)",
+                                                  stage, doneFiles, totalFiles,
+                                                  doneBytes / (1024.0 * 1024.0 * 1024.0),
+                                                  totalBytes / (1024.0 * 1024.0 * 1024.0));
+                                      } else if (totalBytes > (1L << 20)) {
+                                          msg = String.format("%s — %.1f / %.1f MB",
+                                                  stage, doneBytes / (1024.0 * 1024.0), totalBytes / (1024.0 * 1024.0));
+                                      } else {
+                                          msg = stage;
+                                      }
+                                      runOnUiThread(new Runnable() {
+                                          @Override public void run() {
+                                              progressBar.setProgress(pct);
+                                              progressLabel.setText(msg);
+                                          }
+                                      });
+                                  }
+                              };
+
+                              errorMsg = NspExtractor.nativeExtract(
+                                      pfd.getFd(),
+                                      keysBytes,
+                                      getAssets(),
+                                      root.getAbsolutePath(),
+                                      prog);
+
+                              if (errorMsg == null && pickedUpdate != null) {
+                                  upfd = getContentResolver().openFileDescriptor(pickedUpdate, "r");
+                                  if (upfd == null) throw new IOException("Failed to open the Update file.");
+                                  String upRes = NspExtractor.nativeExtractUpdate(
+                                          pfd.getFd(),
+                                          upfd.getFd(),
+                                          keysBytes,
+                                          getAssets(),
+                                          root.getAbsolutePath(),
+                                          prog);
+                                  if (upRes == null || !upRes.startsWith("OK:")) {
+                                      errorMsg = (upRes != null && !upRes.isEmpty()) ? upRes : "Update installation failed.";
+                                  }
+                              }
+
+                              if (errorMsg == null && !pickedDlcs.isEmpty()) {
+                                  for (Uri dUri : pickedDlcs) {
+                                      try (ParcelFileDescriptor dpfd = getContentResolver().openFileDescriptor(dUri, "r")) {
+                                          if (dpfd == null) throw new IOException("Failed to open DLC file.");
+                                          String dRes = NspExtractor.nativeExtractDlc(
+                                                  dpfd.getFd(),
+                                                  keysBytes,
+                                                  root.getAbsolutePath(),
+                                                  prog);
+                                          if (dRes == null || !dRes.startsWith("OK:")) {
+                                              errorMsg = (dRes != null && !dRes.isEmpty()) ? dRes : "DLC installation failed.";
+                                              break;
+                                          }
+                                      }
+                                  }
+                              }
+
+                              if (errorMsg == null) {
+                                  marker.delete();
+                                  if (!isDataReady(root)) {
+                                      errorMsg = "Extraction finished, but not all game files were found.";
+                                  }
+                              }
+                          } catch (Exception e) {
+                              errorMsg = e.getMessage() != null ? e.getMessage() : e.toString();
+                          } finally {
+                              if (upfd != null) {
+                                  try { upfd.close(); } catch (IOException ignored) {}
+                              }
+                              if (pfd != null) {
+                                  try { pfd.close(); } catch (IOException ignored) {}
+                              }
+                          }
+
+                          final String finalError = errorMsg;
+                          runOnUiThread(new Runnable() {
+                              @Override public void run() {
+                                  getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                                  running = false;
+                                  updateButtons();
+                                  if (finalError == null) {
+                                      launchGame();
+                                  } else {
+                                      showError(finalError);
+                                  }
+                              }
+                          });
+                      }
+                  }, "sxsg-unpack").start();
+              }
+
+              private byte[] readKeys(Uri uri) throws IOException {
+                  try (InputStream is = getContentResolver().openInputStream(uri)) {
+                      if (is == null) throw new IOException("Failed to read prod.keys.");
+                      ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int n;
+                      int total = 0;
+                      while ((n = is.read(buf)) >= 0) {
+                          total += n;
+                          if (total > (1 << 20)) throw new IOException("Key file is too large (> 1 MB).");
+                          bos.write(buf, 0, n);
+                      }
+                      return bos.toByteArray();
+                  }
+              }
+
+              private void showError(String msg) {
+                  errorLabel.setText(msg);
+                  errorLabel.setVisibility(View.VISIBLE);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (!running) super.onBackPressed();
+              }
+          }
+          JAVAEOF2
+          cat > $J/GameStorage.java <<'JAVAEOF2'
+          package org.nx2a;
+
+          import android.content.Context;
+          import android.os.Environment;
+          import java.io.File;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Locale;
+
+          /** App-owned game directories; no broad storage permission or raw SAF paths. */
+          final class GameStorage {
+              private static final String PREFS = "sxsg_storage";
+              private static final String KEY = "game_root";
+              private static final String CUSTOM = "custom:";   // prefixo que marca uma pasta escolhida pelo usuario
+              private GameStorage() {}
+
+              static List<File> available(Context context) {
+                  ArrayList<File> out = new ArrayList<>();
+                  File[] dirs = context.getExternalFilesDirs(null);
+                  if (dirs != null) for (File dir : dirs) {
+                      if (dir != null && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(dir)))
+                          out.add(dir.getAbsoluteFile());
+                  }
+                  if (out.isEmpty() && context.getExternalFilesDir(null) == null)
+                      out.add(context.getFilesDir().getAbsoluteFile());
+                  return out;
+              }
+
+              static File selected(Context context) {
+                  String saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, null);
+                  List<File> dirs = available(context);
+                  if (saved == null) return dirs.isEmpty() ? null : dirs.get(0);
+                  if (saved.startsWith(CUSTOM)) {                         // pasta escolhida pelo usuario no app Arquivos
+                      File custom = new File(saved.substring(CUSTOM.length()));
+                      if (!custom.isDirectory()) custom.mkdirs();         // a pasta foi apagada: tenta criar de novo (precisa de acesso a todos os arquivos)
+                      return custom.isDirectory() ? custom : null;        // cartao removido ou sem permissao: volta a pedir
+                  }
+                  File internal = context.getFilesDir().getAbsoluteFile();
+                  if (saved.equals(internal.getAbsolutePath())) return internal;
+                  for (File dir : dirs) if (saved.equals(dir.getAbsolutePath())) return dir;
+                  return null; // removable storage was disconnected; never use another game's data silently
+              }
+
+              static boolean select(Context context, File dir) {
+                  if (dir == null) return false;
+                  if (!available(context).contains(dir.getAbsoluteFile()) && !isCustom(context, dir)) return false;
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                          .putString(KEY, dir.getAbsolutePath()).commit();
+              }
+
+              /** Grava uma pasta qualquer (ja convertida em caminho real) como local de instalacao. */
+              static boolean selectCustom(Context context, File dir) {
+                  if (dir == null || !dir.isDirectory() || !dir.canWrite()) return false;
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                          .putString(KEY, CUSTOM + dir.getAbsolutePath()).commit();
+              }
+
+              /** True quando o local escolhido e uma pasta personalizada (e e esta pasta). */
+              static boolean isCustom(Context context, File dir) {
+                  String saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, null);
+                  return saved != null && saved.startsWith(CUSTOM) && dir != null
+                          && saved.equals(CUSTOM + dir.getAbsolutePath());
+              }
+
+              /** Volta para o local padrao do app. */
+              static boolean useDefault(Context context) {
+                  List<File> dirs = available(context);
+                  if (dirs.isEmpty()) return false;
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                          .putString(KEY, dirs.get(0).getAbsolutePath()).commit();
+              }
+
+              static String label(Context context, File dir) {
+                  if (dir == null) return "Selected storage unavailable — select a mounted device";
+                  boolean removable = false;
+                  boolean custom = isCustom(context, dir);
+                  if (!dir.getAbsoluteFile().equals(context.getFilesDir().getAbsoluteFile())) {
+                      try { removable = Environment.isExternalStorageRemovable(dir); }
+                      catch (IllegalArgumentException ignored) { /* private internal fallback */ }
+                  }
+                  String freeStr = "";
+                  try {
+                      long usable = dir.getUsableSpace();
+                      if (usable > 0L) {
+                          double gb = usable / (1024.0 * 1024.0 * 1024.0);
+                          freeStr = String.format(Locale.US, " (%.1f GB free)", gb);
+                      }
+                  } catch (RuntimeException ignored) {
+                  }
+                  if (custom) return "Your folder" + freeStr + " — " + dir.getAbsolutePath();
+                  return (removable ? "SD card" : "Internal storage") + freeStr + " — " + dir.getAbsolutePath();
+              }
+          }
+          JAVAEOF2
+          cat > $J/GameDocumentsProvider.java <<'JAVAEOF2'
+          package org.nx2a;
+
+          import android.database.Cursor;
+          import android.database.MatrixCursor;
+          import android.os.CancellationSignal;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.DocumentsContract.Document;
+          import android.provider.DocumentsContract.Root;
+          import android.provider.DocumentsProvider;
+          import android.webkit.MimeTypeMap;
+          import java.io.File;
+          import java.io.FileNotFoundException;
+
+          /** Mostra a pasta de dados do jogo (saves, mods, cache) no app Arquivos do Android. */
+          public final class GameDocumentsProvider extends DocumentsProvider {
+              // Id da raiz que aparece na gaveta do app Arquivos
+              private static final String ROOT_ID = "sxsg";
+              // Colunas que o app Arquivos pergunta sobre a raiz
+              private static final String[] ROOT_COLS = {
+                  Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_ICON, Root.COLUMN_TITLE,
+                  Root.COLUMN_SUMMARY, Root.COLUMN_DOCUMENT_ID, Root.COLUMN_AVAILABLE_BYTES};
+              // Colunas que o app Arquivos pergunta sobre cada arquivo/pasta
+              private static final String[] DOC_COLS = {
+                  Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+                  Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED};
+
+              private static final String ROOT_DOC = "root";   // id do documento raiz: o app Arquivos nao aceita id vazio
+              private File base;   // pasta raiz exposta: o local de instalacao escolhido (ou Android/data/<pacote>/files)
+
+              @Override public boolean onCreate() { return true; }
+
+              // A pasta de dados do jogo agora (acompanha o "Install location" escolhido no app)
+              private File base() {
+                  File sel = null;
+                  try { sel = GameStorage.selected(getContext()); } catch (RuntimeException ignored) { }
+                  base = (sel != null && sel.isDirectory()) ? sel : getContext().getExternalFilesDir(null);
+                  return base;
+              }
+
+              // O id de um documento e "root" (a raiz) ou "root/<caminho relativo>"
+              private File fileFor(String id) throws FileNotFoundException {
+                  if (base() == null) throw new FileNotFoundException("sem armazenamento");
+                  if (!id.equals(ROOT_DOC) && !id.startsWith(ROOT_DOC + "/")) throw new FileNotFoundException(id);
+                  String rel = id.length() > ROOT_DOC.length() ? id.substring(ROOT_DOC.length() + 1) : "";
+                  File f = rel.isEmpty() ? base : new File(base, rel);
+                  try {
+                      // Bloqueia "../" para ninguem sair da pasta do jogo
+                      if (!f.getCanonicalPath().startsWith(base.getCanonicalPath())) throw new FileNotFoundException("fora da raiz");
+                  } catch (java.io.IOException e) { throw new FileNotFoundException(e.getMessage()); }
+                  if (!f.exists()) throw new FileNotFoundException(id);
+                  return f;
+              }
+
+              private String idFor(File f) {
+                  String b = base.getAbsolutePath(), p = f.getAbsolutePath();
+                  return p.length() <= b.length() ? ROOT_DOC : ROOT_DOC + "/" + p.substring(b.length() + 1);
+              }
+
+              private static String mimeOf(File f) {
+                  if (f.isDirectory()) return Document.MIME_TYPE_DIR;
+                  String n = f.getName();
+                  int dot = n.lastIndexOf('.');
+                  if (dot >= 0) {
+                      String m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(n.substring(dot + 1).toLowerCase());
+                      if (m != null) return m;
+                  }
+                  return "application/octet-stream";
+              }
+
+              private void addRow(MatrixCursor c, File f) {
+                  int flags = Document.FLAG_SUPPORTS_DELETE | Document.FLAG_SUPPORTS_RENAME;
+                  if (f.isDirectory()) flags |= Document.FLAG_DIR_SUPPORTS_CREATE;
+                  else flags |= Document.FLAG_SUPPORTS_WRITE;
+                  boolean isRoot = f.equals(base);
+                  if (isRoot) flags &= ~(Document.FLAG_SUPPORTS_DELETE | Document.FLAG_SUPPORTS_RENAME);
+                  c.newRow().add(Document.COLUMN_DOCUMENT_ID, idFor(f))
+                          .add(Document.COLUMN_DISPLAY_NAME, isRoot ? "Sonic X Shadow Generations" : f.getName())
+                          .add(Document.COLUMN_MIME_TYPE, mimeOf(f))
+                          .add(Document.COLUMN_FLAGS, flags)
+                          .add(Document.COLUMN_SIZE, f.isDirectory() ? null : f.length())
+                          .add(Document.COLUMN_LAST_MODIFIED, f.lastModified());
+              }
+
+              @Override public Cursor queryRoots(String[] projection) {
+                  MatrixCursor c = new MatrixCursor(projection != null ? projection : ROOT_COLS);
+                  if (base() == null) return c;
+                  c.newRow().add(Root.COLUMN_ROOT_ID, ROOT_ID)
+                          .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE | Root.FLAG_SUPPORTS_IS_CHILD)
+                          .add(Root.COLUMN_ICON, getContext().getApplicationInfo().icon)
+                          .add(Root.COLUMN_TITLE, "Sonic X Shadow Generations")
+                          .add(Root.COLUMN_SUMMARY, "Game data: saves, mods, shader cache")
+                          .add(Root.COLUMN_DOCUMENT_ID, ROOT_DOC)
+                          .add(Root.COLUMN_AVAILABLE_BYTES, base.getFreeSpace());
+                  return c;
+              }
+
+              @Override public Cursor queryDocument(String id, String[] projection) throws FileNotFoundException {
+                  MatrixCursor c = new MatrixCursor(projection != null ? projection : DOC_COLS);
+                  addRow(c, fileFor(id));
+                  return c;
+              }
+
+              @Override public Cursor queryChildDocuments(String parentId, String[] projection, String sortOrder) throws FileNotFoundException {
+                  MatrixCursor c = new MatrixCursor(projection != null ? projection : DOC_COLS);
+                  File[] kids = fileFor(parentId).listFiles();
+                  if (kids != null) for (File k : kids) addRow(c, k);
+                  return c;
+              }
+
+              @Override public ParcelFileDescriptor openDocument(String id, String mode, CancellationSignal signal) throws FileNotFoundException {
+                  return ParcelFileDescriptor.open(fileFor(id), ParcelFileDescriptor.parseMode(mode));
+              }
+
+              @Override public String createDocument(String parentId, String mime, String name) throws FileNotFoundException {
+                  File dir = fileFor(parentId);
+                  File f = new File(dir, name);
+                  // Se o nome ja existe, acrescenta " (1)", " (2)"...
+                  for (int i = 1; f.exists(); i++) f = new File(dir, name + " (" + i + ")");
+                  try {
+                      if (Document.MIME_TYPE_DIR.equals(mime)) { if (!f.mkdir()) throw new FileNotFoundException("mkdir"); }
+                      else if (!f.createNewFile()) throw new FileNotFoundException("create");
+                  } catch (java.io.IOException e) { throw new FileNotFoundException(e.getMessage()); }
+                  return idFor(f);
+              }
+
+              @Override public void deleteDocument(String id) throws FileNotFoundException {
+                  deleteTree(fileFor(id));
+              }
+
+              private static void deleteTree(File f) {
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) deleteTree(k);
+                  f.delete();
+              }
+
+              @Override public String renameDocument(String id, String newName) throws FileNotFoundException {
+                  File f = fileFor(id);
+                  File to = new File(f.getParentFile(), newName);
+                  if (!f.renameTo(to)) throw new FileNotFoundException("rename");
+                  return idFor(to);
+              }
+
+              @Override public boolean isChildDocument(String parentId, String id) {
+                  return id.equals(parentId) || id.startsWith(parentId + "/");
+              }
+          }
+          JAVAEOF2
+          cat > $J/NspExtractor.java <<'JAVAEOF2'
+          package org.nx2a;
+
+          import android.content.res.AssetManager;
+
+          public final class NspExtractor {
+              static {
+                  System.loadLibrary("dmhost");
+              }
+
+              public interface Progress {
+                  void onProgress(String stage, long doneBytes, long totalBytes, int doneFiles, int totalFiles);
+              }
+
+              public static native String nativeExtract(
+                      int nspFd,
+                      byte[] keysBytes,
+                      AssetManager assets,
+                      String outDir,
+                      Progress callback);
+
+              public static native String nativeExtractDlc(
+                      int nspFd,
+                      byte[] keysBytes,
+                      String outDir,
+                      Progress callback);
+
+              public static native String nativeExtractUpdate(
+                      int baseFd,
+                      int updateFd,
+                      byte[] keysBytes,
+                      AssetManager assets,
+                      String outDir,
+                      Progress callback);
+
+              public static native String nativeSyncShaders(
+                      AssetManager assets,
+                      String outDir);
+
+              /** Modo nativo: pega os modulos crus de uma pasta exefs do usuario (main, subsdk0, sdk), aplica os patches do app e grava em modsDir. Devolve null se deu certo, ou a mensagem de erro. */
+              public static native String nativeSetupOwn(
+                      AssetManager assets,
+                      String exefsDir,
+                      String modsDir);
+
+              private NspExtractor() {}
+          }
+          JAVAEOF2
+          # compila o Java com o SDK do Android que ja vem no runner e converte para dex
+          JAR=$(ls -d $ANDROID_HOME/platforms/android-*/android.jar | sort -V | tail -1)
+          D8=$(ls -d $ANDROID_HOME/build-tools/*/d8 | sort -V | tail -1)
+          mkdir -p /tmp/cls /tmp/dex .work/out
+          javac -encoding UTF-8 -source 8 -target 8 -classpath "$JAR" -d /tmp/cls $J/*.java
+          "$D8" --min-api 29 --lib "$JAR" --output /tmp/dex $(find /tmp/cls -name '*.class')
+          cp /tmp/dex/classes.dex /tmp/classes.dex
+      - name: Build libdmhost
+        run: |
+          echo "NDK: $ANDROID_NDK_LATEST_HOME"
+          python3 nxnative/dm/android/build.py --game 01005EA01C0FC000 --ndk "$ANDROID_NDK_LATEST_HOME" --release --adrenotools --out .work/out
+      - name: Copy classes.dex into the artifact
+        if: inputs.ui == 'true'
+        run: cp /tmp/classes.dex .work/out/classes.dex
+      - name: Write VERSION.txt
+        run: |
+          {
+            echo "versao=${{ inputs.hostver }}"
+            echo "ref=${{ inputs.ref }}"
+            echo "zerodet=${{ inputs.patch }}"
+            echo "emptydet=${{ inputs.emptydet }}"
+            echo "mipzero=${{ inputs.mipzero }}"
+            echo "census=${{ inputs.census }}"
+            echo "sparselog=${{ inputs.sparselog }}"
+            echo "focusfix=${{ inputs.focusfix }}"
+            echo "ui=${{ inputs.ui }}"
+            echo "data=$(date -u +%Y-%m-%dT%H:%MZ)"
+          } > .work/out/VERSION.txt
+          cat .work/out/VERSION.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          # nome do artefato: libdmhost-patch se algum patch (zerodet, emptydet, mipzero ou census) foi aplicado, libdmhost-nopatch se nenhum
+          name: ${{ (inputs.patch == 'true' || inputs.emptydet == 'true' || inputs.mipzero == 'true' || inputs.census == 'true' || inputs.sparselog == 'true' || inputs.focusfix == 'true' || inputs.ui == 'true') && 'libdmhost-patch' || 'libdmhost-nopatch' }}
+          path: .work/out/
