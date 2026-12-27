@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.0'
+        default: '3.0.1'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1082,13 +1082,20 @@ jobs:
           static int g_sh_skip;                              // 1 while the current target is a skipped shadow map (clears and draws are dropped)
           static struct { uint64_t key, last_run, dec_frame; uint32_t runs; int dec; } g_sh_tab[24]; static int g_sh_nt;
           static uint64_t g_sh_frame = ~0ull, g_sh_idx_key[24]; static int g_sh_idx_n;
-          static uint64_t g_sh_cnt_run, g_sh_cnt_skip, g_sh_last_log; static int g_sh_nlog;
+          static uint64_t g_sh_cnt_run, g_sh_cnt_skip, g_sh_last_log; static int g_sh_nlog, g_sh_ndiag;
           static int shskip_decide(const p_set_rt *r) {
               if (g_x_shskip < 0) { const char *e = getenv("DM_X_SHSKIP"); g_x_shskip = e ? atoi(e) : 0; if (g_x_shskip) VKLOG("[shskip] on (mode %d): 512x512 shadow passes in alternate frames", g_x_shskip); }
-              if (!g_x_shskip || r->n < 1 || !r->color[0] || r->color[0]->magic != MAGIC('T', 'E', 'X', 0)) return 0;
-              const tex_t *c = r->color[0];
-              if (c->d.width != 512u || c->d.height != 512u) return 0;
-              uint64_t key = c->serial * 131u + (r->has_cview[0] ? (uint64_t)r->cview[0].min_layer + 1u : 0u);   // the target and its layer
+              if (!g_x_shskip) return 0;
+              const tex_t *c0 = (r->n >= 1 && r->color[0] && r->color[0]->magic == MAGIC('T', 'E', 'X', 0)) ? r->color[0] : NULL;   // colour target 0, if there is one
+              const tex_t *dp = (r->depth && r->depth->magic == MAGIC('T', 'E', 'X', 0)) ? r->depth : NULL;                         // depth target, if there is one
+              int ncol = 0; for (int i = 0; i < r->n && i < 8; i++) if (r->color[i]) ncol++;
+              int c512 = c0 && c0->d.width == 512u && c0->d.height == 512u, d512 = dp && dp->d.width == 512u && dp->d.height == 512u;
+              if ((c512 || d512) && g_sh_ndiag < 8) { g_sh_ndiag++; VKLOG("[shskip] saw 512x512 target: %d colour (first %ux%u fmt %d), depth %ux%u fmt %d", ncol, c0 ? c0->d.width : 0, c0 ? c0->d.height : 0, c0 ? c0->d.format : 0, dp ? dp->d.width : 0, dp ? dp->d.height : 0, dp ? dp->d.format : 0); }
+              // a shadow map: a 512x512 depth target with no colour target at all (depth-only pass), or a 512x512 colour target
+              const tex_t *c = (d512 && ncol == 0) ? dp : c512 ? c0 : NULL;
+              if (!c) return 0;
+              int use_depth = c == dp;
+              uint64_t key = c->serial * 131u + (use_depth ? (r->has_dview ? (uint64_t)r->dview.min_layer + 1u : 0u) : (r->has_cview[0] ? (uint64_t)r->cview[0].min_layer + 1u : 0u));   // the target and its layer
               uint64_t fr = g_tex_frame;
               if (fr != g_sh_frame) { g_sh_frame = fr; g_sh_idx_n = 0; }
               int idx = -1;
@@ -1101,7 +1108,7 @@ jobs:
               int skip = (((uint64_t)idx + fr) & 1u) && g_sh_tab[t].runs >= 3 && g_sh_tab[t].last_run + 1 == fr;
               g_sh_tab[t].dec_frame = fr; g_sh_tab[t].dec = skip;
               if (skip) g_sh_cnt_skip++; else { g_sh_cnt_run++; g_sh_tab[t].runs++; g_sh_tab[t].last_run = fr; }
-              if (g_sh_nlog < 12) { g_sh_nlog++; VKLOG("[shskip] frame %llu target %d (serial %llu layer %d): %s", (unsigned long long)fr, idx, (unsigned long long)c->serial, r->has_cview[0] ? (int)r->cview[0].min_layer : -1, skip ? "skipped" : "drawn"); }
+              if (g_sh_nlog < 12) { g_sh_nlog++; VKLOG("[shskip] frame %llu target %d (%s, serial %llu layer %d): %s", (unsigned long long)fr, idx, use_depth ? "depth-only" : "colour", (unsigned long long)c->serial, use_depth ? (r->has_dview ? (int)r->dview.min_layer : -1) : (r->has_cview[0] ? (int)r->cview[0].min_layer : -1), skip ? "skipped" : "drawn"); }
               if (fr - g_sh_last_log >= 600) { g_sh_last_log = fr; VKLOG("[shskip] up to frame %llu: %llu shadow passes drawn, %llu skipped, %d targets", (unsigned long long)fr, (unsigned long long)g_sh_cnt_run, (unsigned long long)g_sh_cnt_skip, g_sh_nt); }
               return skip;
           }
