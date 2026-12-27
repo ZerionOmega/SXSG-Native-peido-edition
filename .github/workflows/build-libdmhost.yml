@@ -1039,8 +1039,8 @@ jobs:
             DIAG + 'static void on_pause(ANativeActivity *a) { (void)a; diag_ev("onPause"); go_background(); dm_perf_gpu_release(); }'),
            ('static void on_resume(ANativeActivity *a) { if (g_quit)',
             'static void on_resume(ANativeActivity *a) { diag_ev("onResume"); if (g_quit)'),
-           ('static void on_window_focus(ANativeActivity *a, int focused) { ',
-            'static void on_window_focus(ANativeActivity *a, int focused) { diag_ev(focused ? "onWindowFocusChanged gained" : "onWindowFocusChanged LOST"); '),
+           ('static void on_window_focus(ANativeActivity *a, int focused) {',
+            'static void on_window_focus(ANativeActivity *a, int focused) { diag_ev(focused ? "onWindowFocusChanged gained" : "onWindowFocusChanged LOST");'),
            # c) registra os avisos extras da janela
            ('act->callbacks->onPause = on_pause;',
             'act->callbacks->onConfigurationChanged = diag_cfg; act->callbacks->onLowMemory = diag_lowmem; act->callbacks->onNativeWindowResized = diag_resized; act->callbacks->onNativeWindowRedrawNeeded = diag_redraw; act->callbacks->onContentRectChanged = diag_rect; act->callbacks->onPause = on_pause;'),
