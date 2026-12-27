@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '2.4'
+        default: '2.6'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -995,6 +995,68 @@ jobs:
           print("native_patch24: ok")
           PYEOF3
           python3 /tmp/native_patch24.py nxnative/dm/android
+          cat > /tmp/native_patch26.py <<'PYEOF4'
+          #!/usr/bin/env python3
+          """Host 2.6 (roda DEPOIS do native_patch24.py): 1) padroes do perfil Shadow/Sonic: SYNC_PRESENT, MAX_INFLIGHT=2, PRESENT_MODE=mailbox (o env.txt ainda manda mais que eles);
+          2) registro de diagnostico com horario (relogio do celular) de eventos da janela do Android e de resultados estranhos ao mostrar o frame.
+          Uso: native_patch26.py <pasta nxnative/dm/android>. Cada troca confere que o texto existe uma unica vez."""
+          import sys
+          from pathlib import Path
+
+          A = Path(sys.argv[1])
+
+          def edit(nome, trocas):
+              p = A / nome                                   # arquivo a editar
+              s = p.read_text()                              # le o arquivo inteiro
+              for velho, novo in trocas:                     # cada troca
+                  if s.count(velho) != 1:                    # tem que existir exatamente uma vez
+                      sys.exit(f"{nome}: trecho nao encontrado exatamente uma vez ({s.count(velho)}): {velho[:90]!r}")
+                  s = s.replace(velho, novo)
+              p.write_text(s)                                # grava
+
+          DIAG = r'''// host 2.6: diagnostic log of window events with the phone's wall clock (HH:MM:SS.mmm), to line up a flicker with what Android did at that moment
+          static void diag_ev(const char *what) {
+              struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+              struct tm tmv; time_t sec = ts.tv_sec; localtime_r(&sec, &tmv);
+              LOG("[diag26] %02d:%02d:%02d.%03d %s", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)(ts.tv_nsec / 1000000), what);
+          }
+          static void diag_cfg(ANativeActivity *a) { (void)a; diag_ev("onConfigurationChanged"); }
+          static void diag_lowmem(ANativeActivity *a) { (void)a; diag_ev("onLowMemory"); }
+          static void diag_resized(ANativeActivity *a, ANativeWindow *w) { (void)a; char b[96]; snprintf(b, sizeof b, "onNativeWindowResized %dx%d", w ? ANativeWindow_getWidth(w) : -1, w ? ANativeWindow_getHeight(w) : -1); diag_ev(b); }
+          static void diag_redraw(ANativeActivity *a, ANativeWindow *w) { (void)a; (void)w; diag_ev("onNativeWindowRedrawNeeded"); }
+          static void diag_rect(ANativeActivity *a, const ARect *r) { (void)a; char b[112]; snprintf(b, sizeof b, "onContentRectChanged %d,%d-%d,%d", r ? r->left : -1, r ? r->top : -1, r ? r->right : -1, r ? r->bottom : -1); diag_ev(b); }
+          '''
+
+          edit('front_android.c', [
+           # a) padroes novos do perfil Shadow/Sonic (so valem se o env.txt nao mandar outra coisa)
+           ('        setenv("DM_VK_ZEROCOPY_LAZY", "1", 0);\n',
+            '        setenv("DM_VK_ZEROCOPY_LAZY", "1", 0);\n'
+            '        setenv("DM_VK_SYNC_PRESENT", "1", 0);      // host 2.6: present on the game thread\n'
+            '        setenv("DM_VK_MAX_INFLIGHT", "2", 0);      // host 2.6: at most 2 presents queued\n'
+            '        setenv("DM_VK_PRESENT_MODE", "mailbox", 0); // host 2.6: mailbox swapchain (falls back to FIFO if unsupported)\n'),
+           # b) funcoes de diagnostico antes do on_pause
+           ('static void on_pause(ANativeActivity *a) { (void)a; go_background(); dm_perf_gpu_release(); }',
+            DIAG + 'static void on_pause(ANativeActivity *a) { (void)a; diag_ev("onPause"); go_background(); dm_perf_gpu_release(); }'),
+           ('static void on_resume(ANativeActivity *a) { if (g_quit)',
+            'static void on_resume(ANativeActivity *a) { diag_ev("onResume"); if (g_quit)'),
+           ('static void on_window_focus(ANativeActivity *a, int focused) { ',
+            'static void on_window_focus(ANativeActivity *a, int focused) { diag_ev(focused ? "onWindowFocusChanged gained" : "onWindowFocusChanged LOST"); '),
+           # c) registra os avisos extras da janela
+           ('act->callbacks->onPause = on_pause;',
+            'act->callbacks->onConfigurationChanged = diag_cfg; act->callbacks->onLowMemory = diag_lowmem; act->callbacks->onNativeWindowResized = diag_resized; act->callbacks->onNativeWindowRedrawNeeded = diag_redraw; act->callbacks->onContentRectChanged = diag_rect; act->callbacks->onPause = on_pause;'),
+          ])
+
+          edit('gfx_vk_present.c', [
+           ('    if (r < 0) { VKRED_ONCE(90, "vkAcquireNextImageKHR: %d", r); return; }',
+            '    if (r != VK_SUCCESS) { static int dn; if (dn++ < 200) VKLOG("[diag26] acquire result %d (frame %llu)", r, (unsigned long long)ticket); }   // host 2.6\n'
+            '    if (r < 0) { VKRED_ONCE(90, "vkAcquireNextImageKHR: %d", r); return; }'),
+           ('    r = vkQueuePresentKHR(V.q, &pi);\n',
+            '    r = vkQueuePresentKHR(V.q, &pi);\n'
+            '    if (r != VK_SUCCESS) { static int dn; if (dn++ < 200) VKLOG("[diag26] present result %d (frame %llu)", r, (unsigned long long)ticket); }   // host 2.6\n'),
+          ])
+          print("native_patch26: ok")
+          PYEOF4
+          python3 /tmp/native_patch26.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
@@ -1560,7 +1622,7 @@ jobs:
                   if (vSonic == null) version = vShadow + " (Sonic part not found)";
                   else if (vSonic.equals(vShadow)) version = vShadow;
                   else version = "Shadow " + vShadow + ", Sonic " + vSonic;
-                  final String[] dlcNames = {"", "Deluxe Edition", "Sonic Jam", "Modern Sonic", "Sonic 3 Movie Pack"};
+                  final String[] dlcNames = {"", "Digital Deluxe Edition Content Pack", "Sonic Jam Skin", "Modern Sonic Legacy Skin", "Sonic the Hedgehog 3 Movie Pack"};
                   List<String> dlcs = new ArrayList<>();
                   for (int i = 1; i <= 8; i++) {
                       File d = new File(folder, "aoc/" + i);
