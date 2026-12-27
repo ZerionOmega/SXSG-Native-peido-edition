@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.0.2'
+        default: '3.1'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1056,11 +1056,11 @@ jobs:
           print("native_patch26: ok")
           PYEOF4
           python3 /tmp/native_patch27.py nxnative/dm/android
-          cat > /tmp/native_patch30.py <<'PYEOF5'
+          cat > /tmp/native_patch31.py <<'PYEOF8'
           #!/usr/bin/env python3
-          """Host 3.0 (roda DEPOIS do native_patch27.py): sombras em quadros alternados, OPCIONAL (DM_X_SHSKIP=1 no env.txt; padrao 0 = desligado).
-          O host pula (descarta clears e draws) as passadas de sombra 512x512 em metade dos quadros e reaproveita o mapa do quadro anterior.
-          Uso: native_patch30.py <pasta nxnative/dm/android>. Cada troca confere que o texto existe uma unica vez."""
+          """Host 3.1 (roda DEPOIS do native_patch27.py): acrescenta o SGSR 1 OFICIAL da Qualcomm (BSD-3-Clause) como 4a opcao do upscaler do menu.
+          Menu: Off / SGSR lite (o antigo "SGSR", feito a mao) / FSR 1.0 (EASU+RCAS) / SGSR 1 (oficial). O SGSR 1 usa o valor de nitidez 1.0 como "senha" interna.
+          Uso: native_patch31.py <pasta nxnative/dm/android>. Cada troca confere que o texto existe uma unica vez."""
           import sys
           from pathlib import Path
 
@@ -1075,115 +1075,105 @@ jobs:
                   s = s.replace(velho, novo)
               p.write_text(s)                                # grava
 
-          BLOCO = r'''// host 3.0: DM_X_SHSKIP=1 (env.txt; default 0 = off): the 512x512 shadow-map passes are replayed in only half of the frames; in the other half their clears and draws are dropped
-          // and the map of the previous frame is reused (at most 1 frame old). A target is only skipped after it was drawn in 3 frames, and never if it was not drawn in the frame before.
-          extern uint64_t g_tex_frame;
-          static int g_x_shskip = -1;                        // -1 not read yet, 0 off, 1 alternate
-          static int g_sh_skip;                              // 1 while the current target is a skipped shadow map (clears and draws are dropped)
-          static struct { uint64_t key, last_run, dec_frame; uint32_t runs; int dec; } g_sh_tab[24]; static int g_sh_nt;
-          static uint64_t g_sh_frame = ~0ull, g_sh_idx_key[24]; static int g_sh_idx_n;
-          static uint64_t g_sh_cnt_run, g_sh_cnt_skip, g_sh_last_log; static int g_sh_nlog, g_sh_ndiag;
-          static int shskip_decide(const p_set_rt *r) {
-              if (g_x_shskip < 0) { const char *e = getenv("DM_X_SHSKIP"); g_x_shskip = e ? atoi(e) : 0; if (g_x_shskip) VKLOG("[shskip] on (mode %d): 512x512 shadow passes in alternate frames", g_x_shskip); }
-              if (!g_x_shskip) return 0;
-              const tex_t *c0 = (r->n >= 1 && r->color[0] && r->color[0]->magic == MAGIC('T', 'E', 'X', 0)) ? r->color[0] : NULL;   // colour target 0, if there is one
-              const tex_t *dp = (r->depth && r->depth->magic == MAGIC('T', 'E', 'X', 0)) ? r->depth : NULL;                         // depth target, if there is one
-              int ncol = 0; for (int i = 0; i < r->n && i < 8; i++) if (r->color[i]) ncol++;
-              int c512 = c0 && c0->d.width == 512u && c0->d.height == 512u, d512 = dp && dp->d.width == 512u && dp->d.height == 512u;
-              if ((c512 || d512) && g_sh_ndiag < 8) { g_sh_ndiag++; VKLOG("[shskip] saw 512x512 target: %d colour (first %ux%u fmt %d), depth %ux%u fmt %d", ncol, c0 ? c0->d.width : 0, c0 ? c0->d.height : 0, c0 ? c0->d.format : 0, dp ? dp->d.width : 0, dp ? dp->d.height : 0, dp ? dp->d.format : 0); }
-              // a shadow map: a 512x512 depth target with no colour target at all (depth-only pass), or a 512x512 colour target
-              const tex_t *c = (d512 && ncol == 0) ? dp : c512 ? c0 : NULL;
-              if (!c) return 0;
-              int use_depth = c == dp;
-              uint64_t key = c->serial * 131u + (use_depth ? (r->has_dview ? (uint64_t)r->dview.min_layer + 1u : 0u) : (r->has_cview[0] ? (uint64_t)r->cview[0].min_layer + 1u : 0u));   // the target and its layer
-              uint64_t fr = g_tex_frame;
-              if (fr != g_sh_frame) { g_sh_frame = fr; g_sh_idx_n = 0; }
-              int idx = -1;
-              for (int i = 0; i < g_sh_idx_n; i++) if (g_sh_idx_key[i] == key) { idx = i; break; }
-              if (idx < 0) { if (g_sh_idx_n >= 24) return 0; idx = g_sh_idx_n; g_sh_idx_key[g_sh_idx_n++] = key; }   // its place in this frame's order
-              int t = -1;
-              for (int i = 0; i < g_sh_nt; i++) if (g_sh_tab[i].key == key) { t = i; break; }
-              if (t < 0) { if (g_sh_nt >= 24) return 0; t = g_sh_nt++; memset(&g_sh_tab[t], 0, sizeof g_sh_tab[t]); g_sh_tab[t].key = key; g_sh_tab[t].dec_frame = ~0ull; }
-              if (g_sh_tab[t].dec_frame == fr) return g_sh_tab[t].dec;   // the same target again in this frame: the same decision
-              int skip = (((uint64_t)idx + fr) & 1u) && g_sh_tab[t].runs >= 3 && g_sh_tab[t].last_run + 1 == fr;
-              g_sh_tab[t].dec_frame = fr; g_sh_tab[t].dec = skip;
-              if (skip) g_sh_cnt_skip++; else { g_sh_cnt_run++; g_sh_tab[t].runs++; g_sh_tab[t].last_run = fr; }
-              if (g_sh_nlog < 12) { g_sh_nlog++; VKLOG("[shskip] frame %llu target %d (%s, serial %llu layer %d): %s", (unsigned long long)fr, idx, use_depth ? "depth-only" : "colour", (unsigned long long)c->serial, use_depth ? (r->has_dview ? (int)r->dview.min_layer : -1) : (r->has_cview[0] ? (int)r->cview[0].min_layer : -1), skip ? "skipped" : "drawn"); }
-              if (fr - g_sh_last_log >= 600) { g_sh_last_log = fr; VKLOG("[shskip] up to frame %llu: %llu shadow passes drawn, %llu skipped, %d targets", (unsigned long long)fr, (unsigned long long)g_sh_cnt_run, (unsigned long long)g_sh_cnt_skip, g_sh_nt); }
-              return skip;
+          SG1 = r'''// ---- Qualcomm Snapdragon Game Super Resolution 1 (sgsr1_shader_mobile.frag, operation mode 1: RGBA, the edge is read from the green channel)
+          // Copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights reserved. SPDX-License-Identifier: BSD-3-Clause
+          // Adapted here: the texture coordinate and the viewport info come from the push constants, and the gathers stay inside the source region.
+          float sgsr1_lanczos2(float x) {
+              float wA = x - 4.0;
+              float wB = x * wA - wA;
+              wA *= wA;
+              return wB * wA;
           }
-          static void set_rt(const p_set_rt *r) {
-              g_sh_skip = shskip_decide(r);'''
-
-          edit('gfx_vk_exec_walker.inc', [
-           ('static void set_rt(const p_set_rt *r) {\n', BLOCO + '\n'),
-           ('case OP_CLEAR_COLOR: if (!g_rc_skip) {', 'case OP_CLEAR_COLOR: if (!g_rc_skip && !g_sh_skip) {'),
-           ('case OP_CLEAR_DS: if (!g_rc_skip) {', 'case OP_CLEAR_DS: if (!g_rc_skip && !g_sh_skip) {'),
-           ('case OP_DRAW: { if (g_rc_skip) break;', 'case OP_DRAW: { if (g_rc_skip || g_sh_skip) break;'),
-           ('case OP_DRAW_IDX: { if (g_rc_skip) break;', 'case OP_DRAW_IDX: { if (g_rc_skip || g_sh_skip) break;'),
-           ('case OP_DRAW_TF: if (!g_rc_skip) {', 'case OP_DRAW_TF: if (!g_rc_skip && !g_sh_skip) {'),
-          ])
-          print("native_patch30: ok")
-          PYEOF5
-          python3 /tmp/native_patch30.py nxnative/dm/android
-          cat > /tmp/native_patch302.py <<'PYEOF6'
-          #!/usr/bin/env python3
-          """Host 3.0.2 (roda DEPOIS do native_patch30.py): diagnostico DM_X_SHDUMP=1 (env.txt; padrao 0 = desligado).
-          A cada 300 quadros registra 6 quadros seguidos: os buffers de constantes da passada de sombra (vertex shader) e do compute de iluminacao (0ac18878bfffc3ea),
-          para eu achar onde fica a matriz da sombra. Nao muda a imagem nem o desempenho (so escreve no log).
-          Uso: native_patch302.py <pasta nxnative/dm/android>. Cada troca confere que o texto existe uma unica vez."""
-          import sys
-          from pathlib import Path
-
-          A = Path(sys.argv[1])                              # pasta android do host
-
-          def edit(nome, trocas):
-              p = A / nome                                   # arquivo a editar
-              s = p.read_text()                              # le o arquivo inteiro
-              for velho, novo in trocas:                     # cada troca
-                  if s.count(velho) != 1:                    # tem que existir exatamente uma vez
-                      sys.exit(f"{nome}: trecho nao encontrado exatamente uma vez ({s.count(velho)}): {velho[:90]!r}")
-                  s = s.replace(velho, novo)
-              p.write_text(s)                                # grava
-
-          FUNC = r'''static uint64_t g_ubolog_key; static int g_ubolog_n;
-          // host 3.0.2: DM_X_SHDUMP=1 (env.txt; default 0): 6 consecutive frames out of every 300, log the constant buffers the 512x512 shadow pass's vertex shader and the lighting compute (0ac18878bfffc3ea) read
-          static int g_x_shdump = -1, g_sh_is;               // -1 not read yet; g_sh_is = 1 while the bound target is a 512x512 shadow map (set by shskip_decide)
-          static uint64_t g_shd_frame = ~0ull; static uint32_t g_shd_seen; static int g_shd_total;
-          static void shdump_ubo(const vkshader_t *s, int st, int reg, uint64_t a, uint64_t n) {
-              if (g_x_shdump < 0) { const char *e = getenv("DM_X_SHDUMP"); g_x_shdump = e ? atoi(e) : 0; if (g_x_shdump) VKLOG("[shdump] on: 6 frames out of every 300"); }
-              if (g_x_shdump <= 0 || g_shd_total >= 3000 || (g_tex_frame % 300) >= 6) return;
-              int kind = (g_sh_is && st == 0) ? 1 : (s->key == 0x0ac18878bfffc3eaull) ? 2 : 0;   // 1 = shadow vertex shader, 2 = lighting compute
-              if (!kind || reg < 0 || reg > 7) return;
-              if (g_tex_frame != g_shd_frame) { g_shd_frame = g_tex_frame; g_shd_seen = 0; }
-              uint32_t bit = 1u << ((kind - 1) * 8 + reg); if (g_shd_seen & bit) return; g_shd_seen |= bit;   // once per frame and register
-              g_shd_total++;
-              void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst);
-              uint8_t buf[512]; if (n > sizeof buf) n = sizeof buf; memset(buf, 0, sizeof buf); vk_ubd_read(a, n, buf);
-              uint64_t h = 1469598103934665603ull; for (uint64_t i = 0; i < n; i++) h = (h ^ buf[i]) * 1099511628211ull;
-              char t[4096]; int k = 0; for (uint32_t i = 0; i < n / 4 && k < (int)sizeof t - 24; i++) { float v; memcpy(&v, buf + 4 * i, 4); k += snprintf(t + k, sizeof t - (size_t)k, "%s%g", i ? (i % 4 ? " " : " | ") : "", v); }
-              VKLOG("[shdump] frame %llu %s stage %d reg %d size %llu hash %016llx: %s", (unsigned long long)g_tex_frame, kind == 1 ? "shadowVS" : "lightCS", st, reg, (unsigned long long)n, (unsigned long long)h, t);
+          vec2 sgsr1_weight(float dx, float dy, float c, float std) {
+              float x = ((dx * dx) + (dy * dy)) * 0.55 + clamp(abs(c) * std, 0.0, 1.0);
+              float w = sgsr1_lanczos2(x);
+              return vec2(w, w * c);
           }
-          '''
+          vec3 apply_sgsr1(highp vec2 uv) {
+              const float edgeThreshold = 8.0 / 255.0;
+              const float edgeSharpness = 2.0;
+              highp vec2 vi = pc.src_params.zw;                                  // 1 / source size (ViewportInfo.xy)
+              highp vec2 vs = pc.src_params.xy;                                  // source size (ViewportInfo.zw)
+              highp vec2 lo = pc.uv_clamp.xy + 0.5 * vi, hi = pc.uv_clamp.zw - 0.5 * vi;
+              vec4 color = vec4(sample_src(uv), 0.0);
+              highp vec2 imgCoord = uv * vs + vec2(-0.5, 0.5);
+              highp vec2 imgCoordPixel = floor(imgCoord);
+              highp vec2 coord = imgCoordPixel * vi;
+              vec2 pl = imgCoord - imgCoordPixel;
+              vec4 left = textureGather(u_tex, clamp(coord, lo, hi), 1);
+              float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);
+              if (edgeVote > edgeThreshold) {
+                  coord.x += vi.x;
+                  vec4 right = textureGather(u_tex, clamp(coord + vec2(vi.x, 0.0), lo, hi), 1);
+                  vec4 upDown;
+                  upDown.xy = textureGather(u_tex, clamp(coord + vec2(0.0, -vi.y), lo, hi), 1).wz;
+                  upDown.zw = textureGather(u_tex, clamp(coord + vec2(0.0, vi.y), lo, hi), 1).yx;
+                  float mean = (left.y + left.z + right.x + right.w) * 0.25;
+                  left = left - vec4(mean);
+                  right = right - vec4(mean);
+                  upDown = upDown - vec4(mean);
+                  color.w = color.y - mean;
+                  float sum = (((((abs(left.x) + abs(left.y)) + abs(left.z)) + abs(left.w)) + (((abs(right.x) + abs(right.y)) + abs(right.z)) + abs(right.w))) + (((abs(upDown.x) + abs(upDown.y)) + abs(upDown.z)) + abs(upDown.w)));
+                  float std = 2.181818 / max(sum, 1e-6);
+                  vec2 aWY = sgsr1_weight(pl.x, pl.y + 1.0, upDown.x, std);
+                  aWY += sgsr1_weight(pl.x - 1.0, pl.y + 1.0, upDown.y, std);
+                  aWY += sgsr1_weight(pl.x - 1.0, pl.y - 2.0, upDown.z, std);
+                  aWY += sgsr1_weight(pl.x, pl.y - 2.0, upDown.w, std);
+                  aWY += sgsr1_weight(pl.x + 1.0, pl.y - 1.0, left.x, std);
+                  aWY += sgsr1_weight(pl.x, pl.y - 1.0, left.y, std);
+                  aWY += sgsr1_weight(pl.x, pl.y, left.z, std);
+                  aWY += sgsr1_weight(pl.x + 1.0, pl.y, left.w, std);
+                  aWY += sgsr1_weight(pl.x - 1.0, pl.y - 1.0, right.x, std);
+                  aWY += sgsr1_weight(pl.x - 2.0, pl.y - 1.0, right.y, std);
+                  aWY += sgsr1_weight(pl.x - 2.0, pl.y, right.z, std);
+                  aWY += sgsr1_weight(pl.x - 1.0, pl.y, right.w, std);
+                  float finalY = aWY.y / aWY.x;
+                  float maxY = max(max(left.y, left.z), max(right.x, right.w));
+                  float minY = min(min(left.y, left.z), min(right.x, right.w));
+                  finalY = clamp(edgeSharpness * finalY, minY, maxY);
+                  float deltaY = finalY - color.w;
+                  deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);          // smooth high contrast input
+                  color.x = clamp(color.x + deltaY, 0.0, 1.0);
+                  color.y = clamp(color.y + deltaY, 0.0, 1.0);
+                  color.z = clamp(color.z + deltaY, 0.0, 1.0);
+              }
+              return color.xyz;
+          }
 
-          edit('gfx_vk_exec_state.inc', [
-           ('static uint64_t g_ubolog_key; static int g_ubolog_n;\n', FUNC),
+          void main() {
+              if (FSR_MODE == 0) {'''
+
+          edit('shaders/cas.frag', [
+           ('void main() {\n    if (FSR_MODE == 0) {', SG1),
+           ('    if (FSR_MODE == 3) {\n        o_col = vec4(apply_sgsr(v_uv, sharp), 1.0);',
+            '    if (FSR_MODE == 4) {\n        o_col = vec4(apply_sgsr1(v_uv), 1.0);\n        return;\n    }\n    if (FSR_MODE == 3) {\n        o_col = vec4(apply_sgsr(v_uv, sharp), 1.0);'),
           ])
-          edit('gfx_vk_exec_descriptors.inc', [
-           ('            if (__builtin_expect(g_ubolog_key != 0, 0)) ubo_log(s, st, b->reg, u->addr, n);\n            if (scratch_out) *scratch_out = 1;',
-            '            if (__builtin_expect(g_ubolog_key != 0, 0)) ubo_log(s, st, b->reg, u->addr, n);\n            if (__builtin_expect(g_x_shdump != 0, 0)) shdump_ubo(s, st, b->reg, u->addr, n);\n            if (scratch_out) *scratch_out = 1;'),
-           ('    if (__builtin_expect(g_ubolog_key != 0, 0)) ubo_log(s, st, b->reg, u->addr, n);\n    if (__builtin_expect(g_vk_nubd != 0, 0)',
-            '    if (__builtin_expect(g_ubolog_key != 0, 0)) ubo_log(s, st, b->reg, u->addr, n);\n    if (__builtin_expect(g_x_shdump != 0, 0)) shdump_ubo(s, st, b->reg, u->addr, n);\n    if (__builtin_expect(g_vk_nubd != 0, 0)'),
+
+          edit('gfx_vk_present.c', [
+           ('VkSampler samp; VkPipeline pipe[4]; VkFormat pfmt;', 'VkSampler samp; VkPipeline pipe[5]; VkFormat pfmt;'),
+           ('for (int m = 0; m < 4; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }\n        VkShaderModule vm',
+            'for (int m = 0; m < 5; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }\n        VkShaderModule vm'),
+           ('for (int m = 0; m < 4 && !r; m++) {', 'for (int m = 0; m < 5 && !r; m++) {'),
+           ('for (int m = 0; m < 4; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }\n            VKRED_ONCE(114,',
+            'for (int m = 0; m < 5; m++) if (g_cas.pipe[m]) { vkDestroyPipeline(V.dev, g_cas.pipe[m], NULL); g_cas.pipe[m] = VK_NULL_HANDLE; }\n            VKRED_ONCE(114,'),
+           ('int two_pass_fsr = use_cas && sharp >= 0.65f && !present_is_warm() &&', 'int two_pass_fsr = use_cas && sharp >= 0.65f && sharp < 0.995f && !present_is_warm() &&'),
+           ('int fsr_idx = two_pass_fsr ? 1 : (sharp <= 0.0f ? 0 : (sharp < 0.65f ? 3 : 1));', 'int fsr_idx = two_pass_fsr ? 1 : (sharp <= 0.0f ? 0 : (sharp >= 0.995f ? 4 : (sharp < 0.65f ? 3 : 1)));'),
+           ('static const char *const OVM_FSR_MODES[3] = {"Off", "SGSR", "FSR 1.0"};', 'static const char *const OVM_FSR_MODES[4] = {"Off", "SGSR lite", "FSR 1.0", "SGSR 1"};'),
+           ('int fm = (st >> OVM_FSR_SHIFT) & 3;\n            if (fm > 2) fm = 0;', 'int fm = (st >> OVM_FSR_SHIFT) & 3;\n            if (fm > 3) fm = 0;'),
+           ('i == OVM_FSR ? cv_text_w("FSR 1.0", is) + 2 * sh', 'i == OVM_FSR ? cv_text_w("SGSR lite", is) + 2 * sh'),
           ])
-          edit('gfx_vk_exec_walker.inc', [
-           ('    if (!g_x_shskip) return 0;\n    const tex_t *c0',
-            '    g_sh_is = 0;\n    if (g_x_shdump < 0) { const char *ed = getenv("DM_X_SHDUMP"); g_x_shdump = ed ? atoi(ed) : 0; }\n    if (!g_x_shskip && g_x_shdump <= 0) return 0;\n    const tex_t *c0'),
-           ('    if (!c) return 0;\n    int use_depth = c == dp;', '    if (!c) return 0;\n    g_sh_is = 1;\n    int use_depth = c == dp;'),
-           ('    int skip = (((uint64_t)idx + fr) & 1u) &&', '    int skip = g_x_shskip > 0 && (((uint64_t)idx + fr) & 1u) &&'),
+
+          edit('front_android.c', [
+           ('static const char *const FSR_SHARP_VALUES[3] = {"0", "0.45", "0.85"};', 'static const char *const FSR_SHARP_VALUES[4] = {"0", "0.45", "0.85", "1.0"};   // host 3.1: 1.0 = the official SGSR 1 (the present code reads sharpness >= 0.995 as that)'),
+           ('int m = mode < 0 ? 0 : mode > 2 ? 2 : mode;', 'int m = mode < 0 ? 0 : mode > 3 ? 3 : mode;'),
+           ('m == 0 ? "Off" : m == 1 ? "SGSR" : "FSR 1.0", FSR_SHARP_VALUES[m]);', 'm == 0 ? "Off" : m == 1 ? "SGSR lite" : m == 2 ? "FSR 1.0" : "SGSR 1", FSR_SHARP_VALUES[m]);'),
+           ('atomic_store(&g_set_fsr, s <= 0.0f ? 0 : s >= 0.65f ? 2 : 1);', 'atomic_store(&g_set_fsr, s <= 0.0f ? 0 : s >= 0.995f ? 3 : s >= 0.65f ? 2 : 1);'),
+           ('fsr_setting = v < 0 ? 0 : v > 2 ? 2 : v;', 'fsr_setting = v < 0 ? 0 : v > 3 ? 3 : v;'),
+           ('graphics_fsr_apply((atomic_load(&g_set_fsr) + 1) % 3);', 'graphics_fsr_apply((atomic_load(&g_set_fsr) + 1) % 4);'),
           ])
-          print("native_patch302: ok")
-          PYEOF6
-          python3 /tmp/native_patch302.py nxnative/dm/android
+          print("native_patch31: ok")
+          PYEOF8
+          python3 /tmp/native_patch31.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
