@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '2.7'
+        default: '3.0'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1056,6 +1056,69 @@ jobs:
           print("native_patch26: ok")
           PYEOF4
           python3 /tmp/native_patch27.py nxnative/dm/android
+          cat > /tmp/native_patch30.py <<'PYEOF5'
+          #!/usr/bin/env python3
+          """Host 3.0 (roda DEPOIS do native_patch27.py): sombras em quadros alternados, OPCIONAL (DM_X_SHSKIP=1 no env.txt; padrao 0 = desligado).
+          O host pula (descarta clears e draws) as passadas de sombra 512x512 em metade dos quadros e reaproveita o mapa do quadro anterior.
+          Uso: native_patch30.py <pasta nxnative/dm/android>. Cada troca confere que o texto existe uma unica vez."""
+          import sys
+          from pathlib import Path
+
+          A = Path(sys.argv[1])                              # pasta android do host
+
+          def edit(nome, trocas):
+              p = A / nome                                   # arquivo a editar
+              s = p.read_text()                              # le o arquivo inteiro
+              for velho, novo in trocas:                     # cada troca
+                  if s.count(velho) != 1:                    # tem que existir exatamente uma vez
+                      sys.exit(f"{nome}: trecho nao encontrado exatamente uma vez ({s.count(velho)}): {velho[:90]!r}")
+                  s = s.replace(velho, novo)
+              p.write_text(s)                                # grava
+
+          BLOCO = r'''// host 3.0: DM_X_SHSKIP=1 (env.txt; default 0 = off): the 512x512 shadow-map passes are replayed in only half of the frames; in the other half their clears and draws are dropped
+          // and the map of the previous frame is reused (at most 1 frame old). A target is only skipped after it was drawn in 3 frames, and never if it was not drawn in the frame before.
+          extern uint64_t g_tex_frame;
+          static int g_x_shskip = -1;                        // -1 not read yet, 0 off, 1 alternate
+          static int g_sh_skip;                              // 1 while the current target is a skipped shadow map (clears and draws are dropped)
+          static struct { uint64_t key, last_run, dec_frame; uint32_t runs; int dec; } g_sh_tab[24]; static int g_sh_nt;
+          static uint64_t g_sh_frame = ~0ull, g_sh_idx_key[24]; static int g_sh_idx_n;
+          static uint64_t g_sh_cnt_run, g_sh_cnt_skip, g_sh_last_log; static int g_sh_nlog;
+          static int shskip_decide(const p_set_rt *r) {
+              if (g_x_shskip < 0) { const char *e = getenv("DM_X_SHSKIP"); g_x_shskip = e ? atoi(e) : 0; if (g_x_shskip) VKLOG("[shskip] on (mode %d): 512x512 shadow passes in alternate frames", g_x_shskip); }
+              if (!g_x_shskip || r->n < 1 || !r->color[0] || r->color[0]->magic != MAGIC('T', 'E', 'X', 0)) return 0;
+              const tex_t *c = r->color[0];
+              if (c->d.width != 512u || c->d.height != 512u) return 0;
+              uint64_t key = c->serial * 131u + (r->has_cview[0] ? (uint64_t)r->cview[0].min_layer + 1u : 0u);   // the target and its layer
+              uint64_t fr = g_tex_frame;
+              if (fr != g_sh_frame) { g_sh_frame = fr; g_sh_idx_n = 0; }
+              int idx = -1;
+              for (int i = 0; i < g_sh_idx_n; i++) if (g_sh_idx_key[i] == key) { idx = i; break; }
+              if (idx < 0) { if (g_sh_idx_n >= 24) return 0; idx = g_sh_idx_n; g_sh_idx_key[g_sh_idx_n++] = key; }   // its place in this frame's order
+              int t = -1;
+              for (int i = 0; i < g_sh_nt; i++) if (g_sh_tab[i].key == key) { t = i; break; }
+              if (t < 0) { if (g_sh_nt >= 24) return 0; t = g_sh_nt++; memset(&g_sh_tab[t], 0, sizeof g_sh_tab[t]); g_sh_tab[t].key = key; g_sh_tab[t].dec_frame = ~0ull; }
+              if (g_sh_tab[t].dec_frame == fr) return g_sh_tab[t].dec;   // the same target again in this frame: the same decision
+              int skip = (((uint64_t)idx + fr) & 1u) && g_sh_tab[t].runs >= 3 && g_sh_tab[t].last_run + 1 == fr;
+              g_sh_tab[t].dec_frame = fr; g_sh_tab[t].dec = skip;
+              if (skip) g_sh_cnt_skip++; else { g_sh_cnt_run++; g_sh_tab[t].runs++; g_sh_tab[t].last_run = fr; }
+              if (g_sh_nlog < 12) { g_sh_nlog++; VKLOG("[shskip] frame %llu target %d (serial %llu layer %d): %s", (unsigned long long)fr, idx, (unsigned long long)c->serial, r->has_cview[0] ? (int)r->cview[0].min_layer : -1, skip ? "skipped" : "drawn"); }
+              if (fr - g_sh_last_log >= 600) { g_sh_last_log = fr; VKLOG("[shskip] up to frame %llu: %llu shadow passes drawn, %llu skipped, %d targets", (unsigned long long)fr, (unsigned long long)g_sh_cnt_run, (unsigned long long)g_sh_cnt_skip, g_sh_nt); }
+              return skip;
+          }
+          static void set_rt(const p_set_rt *r) {
+              g_sh_skip = shskip_decide(r);'''
+
+          edit('gfx_vk_exec_walker.inc', [
+           ('static void set_rt(const p_set_rt *r) {\n', BLOCO + '\n'),
+           ('case OP_CLEAR_COLOR: if (!g_rc_skip) {', 'case OP_CLEAR_COLOR: if (!g_rc_skip && !g_sh_skip) {'),
+           ('case OP_CLEAR_DS: if (!g_rc_skip) {', 'case OP_CLEAR_DS: if (!g_rc_skip && !g_sh_skip) {'),
+           ('case OP_DRAW: { if (g_rc_skip) break;', 'case OP_DRAW: { if (g_rc_skip || g_sh_skip) break;'),
+           ('case OP_DRAW_IDX: { if (g_rc_skip) break;', 'case OP_DRAW_IDX: { if (g_rc_skip || g_sh_skip) break;'),
+           ('case OP_DRAW_TF: if (!g_rc_skip) {', 'case OP_DRAW_TF: if (!g_rc_skip && !g_sh_skip) {'),
+          ])
+          print("native_patch30: ok")
+          PYEOF5
+          python3 /tmp/native_patch30.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
