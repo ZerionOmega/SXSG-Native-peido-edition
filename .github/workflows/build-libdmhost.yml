@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.0.1'
+        default: '3.0.2'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1126,6 +1126,64 @@ jobs:
           print("native_patch30: ok")
           PYEOF5
           python3 /tmp/native_patch30.py nxnative/dm/android
+          cat > /tmp/native_patch302.py <<'PYEOF6'
+          #!/usr/bin/env python3
+          """Host 3.0.2 (roda DEPOIS do native_patch30.py): diagnostico DM_X_SHDUMP=1 (env.txt; padrao 0 = desligado).
+          A cada 300 quadros registra 6 quadros seguidos: os buffers de constantes da passada de sombra (vertex shader) e do compute de iluminacao (0ac18878bfffc3ea),
+          para eu achar onde fica a matriz da sombra. Nao muda a imagem nem o desempenho (so escreve no log).
+          Uso: native_patch302.py <pasta nxnative/dm/android>. Cada troca confere que o texto existe uma unica vez."""
+          import sys
+          from pathlib import Path
+
+          A = Path(sys.argv[1])                              # pasta android do host
+
+          def edit(nome, trocas):
+              p = A / nome                                   # arquivo a editar
+              s = p.read_text()                              # le o arquivo inteiro
+              for velho, novo in trocas:                     # cada troca
+                  if s.count(velho) != 1:                    # tem que existir exatamente uma vez
+                      sys.exit(f"{nome}: trecho nao encontrado exatamente uma vez ({s.count(velho)}): {velho[:90]!r}")
+                  s = s.replace(velho, novo)
+              p.write_text(s)                                # grava
+
+          FUNC = r'''static uint64_t g_ubolog_key; static int g_ubolog_n;
+          // host 3.0.2: DM_X_SHDUMP=1 (env.txt; default 0): 6 consecutive frames out of every 300, log the constant buffers the 512x512 shadow pass's vertex shader and the lighting compute (0ac18878bfffc3ea) read
+          static int g_x_shdump = -1, g_sh_is;               // -1 not read yet; g_sh_is = 1 while the bound target is a 512x512 shadow map (set by shskip_decide)
+          static uint64_t g_shd_frame = ~0ull; static uint32_t g_shd_seen; static int g_shd_total;
+          static void shdump_ubo(const vkshader_t *s, int st, int reg, uint64_t a, uint64_t n) {
+              if (g_x_shdump < 0) { const char *e = getenv("DM_X_SHDUMP"); g_x_shdump = e ? atoi(e) : 0; if (g_x_shdump) VKLOG("[shdump] on: 6 frames out of every 300"); }
+              if (g_x_shdump <= 0 || g_shd_total >= 3000 || (g_tex_frame % 300) >= 6) return;
+              int kind = (g_sh_is && st == 0) ? 1 : (s->key == 0x0ac18878bfffc3eaull) ? 2 : 0;   // 1 = shadow vertex shader, 2 = lighting compute
+              if (!kind || reg < 0 || reg > 7) return;
+              if (g_tex_frame != g_shd_frame) { g_shd_frame = g_tex_frame; g_shd_seen = 0; }
+              uint32_t bit = 1u << ((kind - 1) * 8 + reg); if (g_shd_seen & bit) return; g_shd_seen |= bit;   // once per frame and register
+              g_shd_total++;
+              void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst);
+              uint8_t buf[512]; if (n > sizeof buf) n = sizeof buf; memset(buf, 0, sizeof buf); vk_ubd_read(a, n, buf);
+              uint64_t h = 1469598103934665603ull; for (uint64_t i = 0; i < n; i++) h = (h ^ buf[i]) * 1099511628211ull;
+              char t[4096]; int k = 0; for (uint32_t i = 0; i < n / 4 && k < (int)sizeof t - 24; i++) { float v; memcpy(&v, buf + 4 * i, 4); k += snprintf(t + k, sizeof t - (size_t)k, "%s%g", i ? (i % 4 ? " " : " | ") : "", v); }
+              VKLOG("[shdump] frame %llu %s stage %d reg %d size %llu hash %016llx: %s", (unsigned long long)g_tex_frame, kind == 1 ? "shadowVS" : "lightCS", st, reg, (unsigned long long)n, (unsigned long long)h, t);
+          }
+          '''
+
+          edit('gfx_vk_exec_state.inc', [
+           ('static uint64_t g_ubolog_key; static int g_ubolog_n;\n', FUNC),
+          ])
+          edit('gfx_vk_exec_descriptors.inc', [
+           ('            if (__builtin_expect(g_ubolog_key != 0, 0)) ubo_log(s, st, b->reg, u->addr, n);\n            if (scratch_out) *scratch_out = 1;',
+            '            if (__builtin_expect(g_ubolog_key != 0, 0)) ubo_log(s, st, b->reg, u->addr, n);\n            if (__builtin_expect(g_x_shdump != 0, 0)) shdump_ubo(s, st, b->reg, u->addr, n);\n            if (scratch_out) *scratch_out = 1;'),
+           ('    if (__builtin_expect(g_ubolog_key != 0, 0)) ubo_log(s, st, b->reg, u->addr, n);\n    if (__builtin_expect(g_vk_nubd != 0, 0)',
+            '    if (__builtin_expect(g_ubolog_key != 0, 0)) ubo_log(s, st, b->reg, u->addr, n);\n    if (__builtin_expect(g_x_shdump != 0, 0)) shdump_ubo(s, st, b->reg, u->addr, n);\n    if (__builtin_expect(g_vk_nubd != 0, 0)'),
+          ])
+          edit('gfx_vk_exec_walker.inc', [
+           ('    if (!g_x_shskip) return 0;\n    const tex_t *c0',
+            '    g_sh_is = 0;\n    if (g_x_shdump < 0) { const char *ed = getenv("DM_X_SHDUMP"); g_x_shdump = ed ? atoi(ed) : 0; }\n    if (!g_x_shskip && g_x_shdump <= 0) return 0;\n    const tex_t *c0'),
+           ('    if (!c) return 0;\n    int use_depth = c == dp;', '    if (!c) return 0;\n    g_sh_is = 1;\n    int use_depth = c == dp;'),
+           ('    int skip = (((uint64_t)idx + fr) & 1u) &&', '    int skip = g_x_shskip > 0 && (((uint64_t)idx + fr) & 1u) &&'),
+          ])
+          print("native_patch302: ok")
+          PYEOF6
+          python3 /tmp/native_patch302.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
