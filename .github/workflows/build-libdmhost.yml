@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.3'
+        default: '3.4'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1313,6 +1313,33 @@ jobs:
           print("native_patch33: ok")
           PYEOF10
           python3 /tmp/native_patch33.py nxnative/dm/android
+          cat > /tmp/native_patch34.py <<'PYEOF11'
+          # native_patch34.py - host 3.4: modo FIFO por padrao + contador do overlay conta quadros realmente mostrados
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new):   # troca um texto que precisa aparecer exatamente uma vez
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == 1, (fn, s.count(old), old[:60])   # exige exatamente uma ocorrencia
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          # 1) modo de apresentacao padrao: FIFO (mailbox descartava quadros no Android); o env.txt ainda pode pedir mailbox
+          sub('front_android.c',
+              'setenv("DM_VK_PRESENT_MODE", "mailbox", 0); // host 2.6: mailbox swapchain (falls back to FIFO if unsupported)',
+              'setenv("DM_VK_PRESENT_MODE", "fifo", 0);    // host 3.4: FIFO (mailbox dropped frames on Android); DM_VK_PRESENT_MODE=mailbox in env.txt still works')
+
+          # 2) contador do overlay: depois de 60 apresentacoes com hora de exibicao, conta os quadros realmente exibidos
+          sub('gfx_vk_present.c',
+              '    uint64_t n = atomic_load(&g_fps_frames);\n    if (!t0 || now - t0 > 2000000000ll)',
+              '    static int src;                                                    // 0 = frames delivered by the game, 1 = frames really shown (display times)\n'
+              '    int want = V.has_dtiming && g_pres_recorded > 60;                  // display times are flowing: count what reached the screen\n'
+              '    uint64_t n = want ? g_pres_recorded : atomic_load(&g_fps_frames);\n'
+              '    if (want != src) { src = want; t0 = 0; }                           // the counter changed: measure anew\n'
+              '    if (!t0 || now - t0 > 2000000000ll)')
+          print('patch34 ok')
+          PYEOF11
+          python3 /tmp/native_patch34.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
