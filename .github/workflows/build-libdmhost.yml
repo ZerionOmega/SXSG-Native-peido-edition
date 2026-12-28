@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.2'
+        default: '3.3'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1205,19 +1205,22 @@ jobs:
               static int on = -1;                                                // -1 = not read yet
               if (on < 0) { const char *e = getenv("DM_X_FPSLOG"); on = e && atoi(e) > 0; if (on) LOG("[fps10] on: one line every 10 s (fps, worst frame, GPU, guess)"); }
               if (!on) return;
-              static double t0 = -1, worst, gsum, rsum; static unsigned n, slow, disc, gn;  // window counters (gn: frames that had a GPU time)
+              static double t0 = -1, worst, gsum, rsum; static unsigned n, slow, disc, gn; static int t0_set;  // window counters (t0_set: the GPU counter was read at the start of the window)
               double now = dm_x_clock_s();
               if (t0 < 0) t0 = now;                                              // first frame starts the window
-              n++; if (g_frame_gpu > 0) { gsum += g_frame_gpu / 1e6; gn++; }     // GPU time of the latest frame, in ms (only when it was measured)
+              extern uint64_t g_gpu_ns;                                          // total GPU busy time since start (same counter as the 'GPU busy' line)
+              static uint64_t gpu0; if (!t0_set) { gpu0 = g_gpu_ns; t0_set = 1; }
+              n++;
               rsum += g_frame_replay / 1e6;                                      // CPU time the replay thread spent on the latest frame, in ms
               if (iv_ms < 0) disc++; else { if (iv_ms > worst) worst = iv_ms; if (iv_ms > 50.0) slow++; }
               if (now - t0 < 10.0) return;                                       // not 10 s yet
-              double fps = n / (now - t0), gpu = gn ? gsum / gn : 0, rep = n ? rsum / n : 0;
+              double fps = n / (now - t0), gpu = n ? (double)(g_gpu_ns - gpu0) / 1e6 / n : 0, rep = n ? rsum / n : 0;   // GPU busy per frame, in ms
+              gn = n;
               const char *g = fps >= 28.0 ? "ok" : gpu >= 26.0 ? "GPU at its limit: heavy scene (shadows / lighting)"
                             : worst > 150.0 ? "isolated stalls over 150 ms: a file, shader or texture loading" : "low fps with a light GPU: CPU or system wait";
               int soc = -1000, bat = -1000; dm_android_temps(&soc, &bat);        // chip and battery temperatures in C (-1000 = unknown)
               LOG("[fps10] t=%.0fs avg %.1f fps (%u frames), worst frame %.0f ms, %u frames over 50 ms, %u discarded, GPU avg %.1f ms (%u of the frames), replay CPU avg %.1f ms, SoC %d C, bat %d C, GPU turbo %s | guess: %s", now, fps, n, worst, slow, disc, gpu, gn, rep, soc, bat, g_turbo_on ? "on" : "off", g);
-              t0 = now; worst = gsum = rsum = 0; n = slow = disc = gn = 0;       // new window
+              t0 = now; worst = gsum = rsum = 0; n = slow = disc = gn = 0; t0_set = 0;   // new window
           }
           void dm_perf_present(double iv_ms) {
               x_fps10(iv_ms);
@@ -1268,6 +1271,48 @@ jobs:
           print("native_patch32: ok")
           PYEOF9
           python3 /tmp/native_patch32.py nxnative/dm/android
+          cat > /tmp/native_patch33.py <<'PYEOF10'
+          # native_patch33.py - host 3.3 (parte 1): DM_X_SPVDUMP grava o SPIR-V de shaders pedidos; DM_X_SKIPCS pula dispatches de compute pedidos
+          import sys, os   # sys: argumentos; os: caminhos
+          A = sys.argv[1]  # pasta nxnative/dm/android
+          def rep(fname, old, new):
+              p = os.path.join(A, fname)                        # caminho do arquivo
+              s = open(p).read()                                # le o arquivo todo
+              assert s.count(old) == 1, (fname, old[:60], s.count(old))   # o trecho tem de existir exatamente 1 vez
+              open(p, "w").write(s.replace(old, new))           # grava com a troca
+          # 1) gfx_vk_shader.c: funcao que grava o .spv e chamada logo antes do conserto do loop do Chaos Control
+          rep("gfx_vk_shader.c",
+              "static uint32_t *spv_shadow_fix_cc_loop(uint32_t *w, uint32_t *nw_io, uint64_t key) {\n",
+              '''// host 3.3: DM_X_SPVDUMP=<chave>[,<chave>...] (hex de 16 digitos) grava o SPIR-V final desses shaders em <files>/spv_<chave>.spv, para analisar um travamento de GPU
+          static void x_spv_dump(const uint32_t *w, uint32_t nw, uint64_t key) {
+              const char *e = getenv("DM_X_SPVDUMP");                         // lista de chaves pedidas
+              if (!e || !*e || !w) return;                                     // nada pedido
+              char hex[24]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)key);   // a chave em texto
+              if (!strstr(e, hex)) return;                                     // este shader nao foi pedido
+              const char *r = getenv("DM_ROOT"); char path[1100];             // pasta de arquivos do jogo
+              snprintf(path, sizeof path, "%s/spv_%s.spv", r ? r : ".", hex);
+              FILE *f = fopen(path, "wb"); if (!f) return;                     // abre o arquivo de saida
+              fwrite(w, 4, nw, f); fclose(f);                                  // grava as palavras do SPIR-V
+              VKLOG("[x] SPIR-V of %s written to %s (%u words)", hex, path, nw);
+          }
+          static uint32_t *spv_shadow_fix_cc_loop(uint32_t *w, uint32_t *nw_io, uint64_t key) {
+          ''')
+          rep("gfx_vk_shader.c",
+              "    if (stage == 1) w = spv_shadow_fix_cc_loop(w, &nw, key);\n",
+              "    if (stage == 1) w = spv_shadow_fix_cc_loop(w, &nw, key);\n    x_spv_dump(w, nw, key);   // host 3.3: DM_X_SPVDUMP\n")
+          # 2) gfx_vk_exec_pipelines.inc: DM_X_SKIPCS entra na lista de compute pulados (logo no inicio, antes de qualquer return antecipado)
+          rep("gfx_vk_exec_pipelines.inc",
+              "    snprintf(g_cskip_path, sizeof g_cskip_path, \"%s/vk_compute_crashed.txt\", root);\n",
+              '''    snprintf(g_cskip_path, sizeof g_cskip_path, "%s/vk_compute_crashed.txt", root);
+              for (const char *q = getenv("DM_X_SKIPCS"); q && *q && g_ncskip < NCSKIP;) {   // host 3.3: DM_X_SKIPCS=<chave>[,<chave>...]: esses compute nao rodam (teste de travamento)
+                  char *n; unsigned long long v = strtoull(q, &n, 16); if (n == q) break;       // le uma chave hex
+                  if (v) { g_cskip[g_ncskip++] = v; VKLOG("[x] DM_X_SKIPCS: compute shader %016llx will not run", v); }
+                  q = *n ? n + 1 : n;                                                            // pula a virgula
+              }
+          ''')
+          print("native_patch33: ok")
+          PYEOF10
+          python3 /tmp/native_patch33.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
