@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.1'
+        default: '3.2'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1174,6 +1174,99 @@ jobs:
           print("native_patch31: ok")
           PYEOF8
           python3 /tmp/native_patch31.py nxnative/dm/android
+          cat > /tmp/native_patch32.py <<'PYEOF9'
+          #!/usr/bin/env python3
+          """Host 3.2 (roda DEPOIS do native_patch31.py): dois registros de diagnostico, ligados so por variavel no env.txt.
+            DM_X_FPSLOG=1   -> uma linha [fps10] a cada 10 s: fps medio, pior quadro, quadros lentos, GPU media e um palpite da causa.
+            DM_X_STAGELOG=1 -> uma linha [fase] a cada arquivo NOVO que o jogo abre (do RomFS), com o tempo em segundos desde o inicio.
+            DM_X_HUDTRACE=<present>[,<present2>] -> loga cada desenho (shaders, blend, profundidade, texturas) dos passes grandes (>=600x340) de 2 presents.
+          Uso: native_patch32.py <pasta nxnative/dm/android>. Cada troca confere que o texto existe uma unica vez."""
+          import sys
+          from pathlib import Path
+
+          A = Path(sys.argv[1])                              # pasta android do host
+          H = A.parent / "host"                              # pasta host (onde fica hle_fs.c)
+
+          def edit(pasta, nome, trocas):
+              p = pasta / nome                               # arquivo a editar
+              s = p.read_text()                              # le o arquivo inteiro
+              for velho, novo in trocas:                     # cada troca
+                  if s.count(velho) != 1:                    # tem que existir exatamente uma vez
+                      sys.exit(f"{nome}: trecho nao encontrado exatamente uma vez ({s.count(velho)}): {velho[:90]!r}")
+                  s = s.replace(velho, novo)
+              p.write_text(s)                                # grava
+
+          # ---------- perf_android.c: relogio do processo + linha [fps10] ----------
+          FPS10 = r'''// ---- host 3.2: DM_X_FPSLOG=1 -> a line every 10 s (average fps, worst frame, slow frames, average GPU, a guess of the cause)
+          static double g_x_base = -1;                                           // clock zero: process start
+          __attribute__((constructor)) static void x_clock_init(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); g_x_base = ts.tv_sec + ts.tv_nsec / 1e9; }
+          double dm_x_clock_s(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec / 1e9 - g_x_base; }   // seconds since start (also used by hle_fs.c)
+          static void x_fps10(double iv_ms) {
+              static int on = -1;                                                // -1 = not read yet
+              if (on < 0) { const char *e = getenv("DM_X_FPSLOG"); on = e && atoi(e) > 0; if (on) LOG("[fps10] on: one line every 10 s (fps, worst frame, GPU, guess)"); }
+              if (!on) return;
+              static double t0 = -1, worst, gsum; static unsigned n, slow, disc;  // window counters
+              double now = dm_x_clock_s();
+              if (t0 < 0) t0 = now;                                              // first frame starts the window
+              n++; gsum += g_frame_gpu > 0 ? g_frame_gpu / 1e6 : 0;              // GPU time of the latest frame, in ms
+              if (iv_ms < 0) disc++; else { if (iv_ms > worst) worst = iv_ms; if (iv_ms > 50.0) slow++; }
+              if (now - t0 < 10.0) return;                                       // not 10 s yet
+              double fps = n / (now - t0), gpu = n ? gsum / n : 0;
+              const char *g = fps >= 28.0 ? "ok" : gpu >= 26.0 ? "GPU at its limit: heavy scene (shadows / lighting)"
+                            : worst > 150.0 ? "isolated stalls over 150 ms: a file, shader or texture loading" : "low fps with a light GPU: CPU or system wait";
+              int soc = -1000, bat = -1000; dm_android_temps(&soc, &bat);        // chip and battery temperatures in C (-1000 = unknown)
+              LOG("[fps10] t=%.0fs avg %.1f fps (%u frames), worst frame %.0f ms, %u frames over 50 ms, %u discarded, GPU avg %.1f ms, SoC %d C, bat %d C, GPU turbo %s | guess: %s", now, fps, n, worst, slow, disc, gpu, soc, bat, g_turbo_on ? "on" : "off", g);
+              t0 = now; worst = gsum = 0; n = slow = disc = 0;                   // new window
+          }
+          void dm_perf_present(double iv_ms) {
+              x_fps10(iv_ms);
+          '''
+          edit(A, "perf_android.c", [("void dm_perf_present(double iv_ms) {\n", FPS10)])
+
+          # ---------- hle_fs.c: [fase] a cada arquivo novo aberto ----------
+          FASE = r'''// ---- host 3.2: DM_X_STAGELOG=1 -> one "[fase]" line for every file the game opens for the first time (read-only), with the time since start
+          __attribute__((weak)) double dm_x_clock_s(void) { return 0; }          // (strong definition: android/perf_android.c)
+          static void x_stage_note(const char *path, int mode) {
+              static int on = -1;                                                // -1 = not read yet
+              if (on < 0) { const char *e = getenv("DM_X_STAGELOG"); on = e && atoi(e) > 0; if (on) LOG("[fase] on: every new file opened is listed"); }
+              if (!on || (mode & (MODE_WRITE | MODE_APPEND))) return;            // only reads
+              static uint8_t seen[1 << 17];                                      // 1M bits: names already listed (a rare collision hides one name)
+              uint32_t h = 2166136261u; for (const char *c = path; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;   // FNV-1a of the name
+              h &= (1u << 20) - 1;
+              if (seen[h >> 3] & (1u << (h & 7))) return;                        // already listed
+              seen[h >> 3] |= (uint8_t)(1u << (h & 7));
+              static unsigned n; if (n++ >= 30000) return;                       // cap
+              LOG("[fase] t=%.1fs opened %s", dm_x_clock_s(), path);
+          }
+          '''
+          edit(H, "hle_fs.c", [
+              ('HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) {\n',
+               FASE + 'HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) {\n'),
+              ("    g_fmode[fd] = (uint8_t)mode; *out = (uint64_t)fd;\n    int ro_mnt = 0;\n",
+               "    g_fmode[fd] = (uint8_t)mode; *out = (uint64_t)fd;\n    x_stage_note(path, mode);                                          // host 3.2 (only with DM_X_STAGELOG=1)\n    int ro_mnt = 0;\n"),
+          ])
+
+          # ---------- DM_X_HUDTRACE=<present>[,<present2>]: log every draw (shaders, blend, depth, textures) of the big passes (>= 600x340) of two presents ----------
+          HUDHELP = r"""// ---- host 3.2: DM_X_HUDTRACE=<present>[,<present2>]: from each present on, for two presents, every draw of the passes that are 600x340 or larger is traced
+          // (DM_VK_TRACE_PASS=9999 is the internal value): shaders, targets, viewport, blend, depth test and textures, to see which draws make the HUD
+          static inline int trace_pass_hit(void) { return g_x_tracepass >= 0 && (g_sub_pass - 1 == g_x_tracepass || (g_x_tracepass == 9999 && S.pass_w >= 600 && S.pass_h >= 340)); }
+          static void x_read(void) {"""
+          HUDTRIG = r"""VKLOG("--- submission at present %llu", (unsigned long long)g_tex_frame); } }
+              { static unsigned long long trig[2]; static int ntrig = -1, fired; static uint64_t until;                       // host 3.2: DM_X_HUDTRACE
+                if (ntrig < 0) { ntrig = 0; const char *ht = getenv("DM_X_HUDTRACE");                                        // read once: up to two present numbers
+                  while (ht && *ht && ntrig < 2) { char *e; unsigned long long v = strtoull(ht, &e, 10); if (e == ht) break; trig[ntrig++] = v; ht = *e ? e + 1 : e; } }
+                if (fired < ntrig && g_tex_frame >= trig[fired]) { until = g_tex_frame + 2; fired++; VKLOG("--- HUD trace starts at present %llu", (unsigned long long)g_tex_frame); }
+                if (until && g_tex_frame < until) g_x_tracepass = 9999; }"""
+          edit(A, "gfx_vk_exec_state.inc", [
+              ("static void x_read(void) {", HUDHELP),
+              ('VKLOG("--- submission at present %llu", (unsigned long long)g_tex_frame); } }', HUDTRIG),
+          ])
+          edit(A, "gfx_vk_exec_draws.inc", [("    if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) g_tracing = 1;\n", "    if (trace_pass_hit()) g_tracing = 1;\n")])
+          edit(A, "gfx_vk_exec_passes.inc", [('    if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) VKLOG("=== traced pass', '    if (trace_pass_hit()) VKLOG("=== traced pass')])
+
+          print("native_patch32: ok")
+          PYEOF9
+          python3 /tmp/native_patch32.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
