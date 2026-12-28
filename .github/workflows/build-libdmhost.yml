@@ -1205,18 +1205,19 @@ jobs:
               static int on = -1;                                                // -1 = not read yet
               if (on < 0) { const char *e = getenv("DM_X_FPSLOG"); on = e && atoi(e) > 0; if (on) LOG("[fps10] on: one line every 10 s (fps, worst frame, GPU, guess)"); }
               if (!on) return;
-              static double t0 = -1, worst, gsum; static unsigned n, slow, disc;  // window counters
+              static double t0 = -1, worst, gsum, rsum; static unsigned n, slow, disc, gn;  // window counters (gn: frames that had a GPU time)
               double now = dm_x_clock_s();
               if (t0 < 0) t0 = now;                                              // first frame starts the window
-              n++; gsum += g_frame_gpu > 0 ? g_frame_gpu / 1e6 : 0;              // GPU time of the latest frame, in ms
+              n++; if (g_frame_gpu > 0) { gsum += g_frame_gpu / 1e6; gn++; }     // GPU time of the latest frame, in ms (only when it was measured)
+              rsum += g_frame_replay / 1e6;                                      // CPU time the replay thread spent on the latest frame, in ms
               if (iv_ms < 0) disc++; else { if (iv_ms > worst) worst = iv_ms; if (iv_ms > 50.0) slow++; }
               if (now - t0 < 10.0) return;                                       // not 10 s yet
-              double fps = n / (now - t0), gpu = n ? gsum / n : 0;
+              double fps = n / (now - t0), gpu = gn ? gsum / gn : 0, rep = n ? rsum / n : 0;
               const char *g = fps >= 28.0 ? "ok" : gpu >= 26.0 ? "GPU at its limit: heavy scene (shadows / lighting)"
                             : worst > 150.0 ? "isolated stalls over 150 ms: a file, shader or texture loading" : "low fps with a light GPU: CPU or system wait";
               int soc = -1000, bat = -1000; dm_android_temps(&soc, &bat);        // chip and battery temperatures in C (-1000 = unknown)
-              LOG("[fps10] t=%.0fs avg %.1f fps (%u frames), worst frame %.0f ms, %u frames over 50 ms, %u discarded, GPU avg %.1f ms, SoC %d C, bat %d C, GPU turbo %s | guess: %s", now, fps, n, worst, slow, disc, gpu, soc, bat, g_turbo_on ? "on" : "off", g);
-              t0 = now; worst = gsum = 0; n = slow = disc = 0;                   // new window
+              LOG("[fps10] t=%.0fs avg %.1f fps (%u frames), worst frame %.0f ms, %u frames over 50 ms, %u discarded, GPU avg %.1f ms (%u of the frames), replay CPU avg %.1f ms, SoC %d C, bat %d C, GPU turbo %s | guess: %s", now, fps, n, worst, slow, disc, gpu, gn, rep, soc, bat, g_turbo_on ? "on" : "off", g);
+              t0 = now; worst = gsum = rsum = 0; n = slow = disc = gn = 0;       // new window
           }
           void dm_perf_present(double iv_ms) {
               x_fps10(iv_ms);
