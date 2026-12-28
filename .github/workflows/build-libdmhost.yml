@@ -7,16 +7,16 @@ on:
         default: 'v1.3.4'
       patch:
         description: apply the zerodet patch (true or false)
-        default: 'false'
+        default: 'true'
       emptydet:
         description: apply the emptydet log patch (true or false)
-        default: 'false'
+        default: 'true'
       mipzero:
         description: apply the mipzero log patch (true or false)
-        default: 'false'
+        default: 'true'
       census:
         description: apply the draw census log patch, which lists every shader pair that draws (true or false)
-        default: 'false'
+        default: 'true'
       sparselog:
         description: OLD sparse guard, only for ref 9040703 (v1.3.4 already has its own fix, leave false there)
         default: 'false'
@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.4'
+        default: '3.5'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1340,6 +1340,53 @@ jobs:
           print('patch34 ok')
           PYEOF11
           python3 /tmp/native_patch34.py nxnative/dm/android
+          cat > /tmp/native_patch35.py <<'PYEOF12'
+          # native_patch35.py - host 3.5: lista de GPU perdida do quadro inteiro + log de custo do frame gen ([fg])
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          # 1) anel de shaders do quadro: de 16 para 4096 entradas (so guarda trocas de shader, e leve)
+          sub('gfx_vk_exec_passes.inc', 'static hang_entry_t g_hang_ring[16];', 'static hang_entry_t g_hang_ring[4096];   // host 3.5: was 16')
+          sub('gfx_vk_exec_passes.inc', '& 15u]', '& 4095u]', 3)
+
+          # 2) depois da lista curta, imprime o quadro que travou e o anterior inteiros, em ordem
+          sub('gfx_vk_exec_passes.inc',
+              '        else VKLOG("[vk]   #%u f%llu VS %016llx FS %016llx %ux%u x%u", off, (unsigned long long)e.frame, (unsigned long long)e.k0, (unsigned long long)e.k1, e.w, e.h, e.cnt);\n    }\n}',
+              '        else VKLOG("[vk]   #%u f%llu VS %016llx FS %016llx %ux%u x%u", off, (unsigned long long)e.frame, (unsigned long long)e.k0, (unsigned long long)e.k1, e.w, e.h, e.cnt);\n    }\n'
+              '    // host 3.5: the whole frame that hung and the one before it, oldest first (a run = consecutive draws with the same shader pair and target size)\n'
+              '    { hang_entry_t last = g_hang_ring[top & 4095u]; if (last.cnt) {\n'
+              '        uint32_t n = 0; while (n < 3000 && n <= top) { hang_entry_t e = g_hang_ring[(top - n) & 4095u]; if (!e.cnt || e.frame + 1 < last.frame) break; n++; }\n'
+              '        VKLOG("[vk] GPU hang: %u shader runs of frame %llu and the one before, oldest first (DM_VK_CRUMBS=1 in env.txt also names the pass the GPU was in):", n, (unsigned long long)last.frame);\n'
+              '        for (uint32_t k = n; k > 0 && n - k < 700; k--) { hang_entry_t e = g_hang_ring[(top - (k - 1)) & 4095u];\n'
+              '            if (e.is_cs) VKLOG("[vk]   f%llu CS %016llx x%u", (unsigned long long)e.frame, (unsigned long long)e.k0, e.cnt);\n'
+              '            else VKLOG("[vk]   f%llu VS %016llx FS %016llx %ux%u x%u", (unsigned long long)e.frame, (unsigned long long)e.k0, (unsigned long long)e.k1, e.w, e.h, e.cnt); }\n'
+              '    } }\n}')
+
+          # 3) frame gen: mede quanto tempo a CPU espera o trabalho do frame gen e conta geracoes; uma linha a cada ~5 s
+          sub('lsfg/lsfg_present.c',
+              '    vkWaitForFences(V.dev, 1, &F.fence, VK_TRUE, UINT64_MAX);\n\n    for (size_t g = 0; g < ng; g++) gen_out[g] = &F.out[g];',
+              '    struct timespec x_t0, x_t1; clock_gettime(CLOCK_MONOTONIC, &x_t0);   // host 3.5: time from submit to the fence = what the frame gen costs the present thread\n'
+              '    vkWaitForFences(V.dev, 1, &F.fence, VK_TRUE, UINT64_MAX);\n'
+              '    clock_gettime(CLOCK_MONOTONIC, &x_t1);\n'
+              '    {   // [fg] log: one line about every 150 calls\n'
+              '        static double x_sum, x_max; static unsigned x_n, x_gen, x_noroom, x_cold, x_ng[4]; static int x_on = -1;\n'
+              '        if (x_on < 0) { const char *e = getenv("DM_X_FGLOG"); x_on = !(e && !atoi(e)); }   // on by default when frame gen is on; DM_X_FGLOG=0 silences it\n'
+              '        double ms = (x_t1.tv_sec - x_t0.tv_sec) * 1e3 + (x_t1.tv_nsec - x_t0.tv_nsec) / 1e6;\n'
+              '        x_sum += ms; if (ms > x_max) x_max = ms; x_n++; x_ng[ng < 3 ? ng : 3]++; if (ng) x_gen += (unsigned)ng; if (F.no_room) x_noroom++; if (!warm) x_cold++;\n'
+              '        if (x_on && x_n >= 150) {\n'
+              '            VKLOG("[fg] mode x%d, %ux%u, flow %d: %u calls, frame gen GPU+wait avg %.1f ms (max %.1f), generated %u frames (calls with 0/1/2/3: %u/%u/%u/%u), no refresh room %u, not warm %u, game interval %.1f ms, display refresh %.1f ms",\n'
+              '                  mult, e.width, e.height, flow, x_n, x_sum / x_n, x_max, x_gen, x_ng[0], x_ng[1], x_ng[2], x_ng[3], x_noroom, x_cold, interval * 1e3, vsync_ns / 1e6);\n'
+              '            x_sum = x_max = 0; x_n = x_gen = x_noroom = x_cold = 0; x_ng[0] = x_ng[1] = x_ng[2] = x_ng[3] = 0; }\n'
+              '    }\n\n    for (size_t g = 0; g < ng; g++) gen_out[g] = &F.out[g];')
+          print('patch35 ok')
+          PYEOF12
+          python3 /tmp/native_patch35.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
