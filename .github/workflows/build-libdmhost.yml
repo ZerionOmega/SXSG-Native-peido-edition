@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.4'
+        default: '3.5.5'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1566,6 +1566,51 @@ jobs:
           print('patch354 ok')
           PYEOF16
           python3 /tmp/native_patch354.py nxnative/dm/android
+          cat > /tmp/native_patch355.py <<'PYEOF17'
+          # native_patch355.py - host 3.5.5: duas opcoes de teste contra a travada do present (ambas desligadas por padrao)
+          #   DM_VK_PRESENT_NOLOCK=1   solta a fila do jogo antes de chamar vkQueuePresentKHR (arriscado: mesma fila, pode dar crash)
+          #   DM_VK_PRESENT_CATCHUP=1  se a fila de quadros a apresentar encher (>= 3 esperando), larga o quadro mais velho em vez de mostrar tudo
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          F = 'gfx_vk_present.c'
+
+          # 1) NOLOCK: no present da fila unica, solta o mutex antes de apresentar
+          sub(F,
+              '    else r = vkQueuePresentKHR(V.q, &pi);\n',
+              '    else {\n'
+              '        static int nolock = -1; if (nolock < 0) { const char *e = getenv("DM_VK_PRESENT_NOLOCK"); nolock = e && atoi(e); if (nolock) VKLOG("[diag355] present SEM segurar a fila do jogo (DM_VK_PRESENT_NOLOCK=1)"); }\n'
+              '        if (nolock) { pthread_mutex_unlock(&g_vk_queue_mu); d355_unl = 1; }   // host 3.5.5: o jogo pode usar a fila durante o present\n'
+              '        r = vkQueuePresentKHR(V.q, &pi);\n'
+              '    }\n')
+          # variavel local que diz se o mutex ja foi solto (declarada junto do cronometro do present)
+          sub(F,
+              '    double d353_t3 = d353_now();   // antes do present\n',
+              '    double d353_t3 = d353_now();   // antes do present\n'
+              '    int d355_unl = 0;   // host 3.5.5: 1 = o mutex da fila ja foi solto antes do present\n')
+          # o unlock final so acontece se ainda estiver segurando
+          sub(F,
+              '    if (g_ppq) pthread_mutex_unlock(&g_ppq_mu); else pthread_mutex_unlock(&g_vk_queue_mu);   // host 3.5.4\n',
+              '    if (g_ppq) pthread_mutex_unlock(&g_ppq_mu); else if (!d355_unl) pthread_mutex_unlock(&g_vk_queue_mu);   // host 3.5.4 / 3.5.5\n')
+
+          # 2) CATCHUP: na thread de apresentar, larga o quadro quando a fila esta quase cheia
+          sub(F,
+              '        typeof(g_pq[0]) e = g_pq[g_pq_tail % PQ_N];\n        pthread_mutex_unlock(&g_pq_mu);\n        if (e.im) {\n',
+              '        typeof(g_pq[0]) e = g_pq[g_pq_tail % PQ_N];\n'
+              '        static int catchup = -1; if (catchup < 0) { const char *ce = getenv("DM_VK_PRESENT_CATCHUP"); catchup = ce && atoi(ce); if (catchup) VKLOG("[diag355] larga quadros velhos se a fila encher (DM_VK_PRESENT_CATCHUP=1)"); }\n'
+              '        int d355_skip = catchup && (int64_t)(g_pq_head - g_pq_tail) >= 3;   // 3 ou mais esperando = a tela travou, mostra so os mais novos\n'
+              '        if (d355_skip) { static int dn; if (dn++ < 100) VKLOG("[diag355] fila de quadros cheia: quadro %llu largado", (unsigned long long)e.n); }\n'
+              '        pthread_mutex_unlock(&g_pq_mu);\n'
+              '        if (e.im && !d355_skip) {\n')
+          print('patch355 ok')
+          PYEOF17
+          python3 /tmp/native_patch355.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
