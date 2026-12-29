@@ -1531,7 +1531,7 @@ jobs:
           # 1) gfx_vk_core.c: variaveis da segunda fila e criacao do device com 2 filas quando pedido e possivel
           sub('gfx_vk_core.c',
               'pthread_mutex_t g_vk_queue_mu = PTHREAD_MUTEX_INITIALIZER;',
-              'VkQueue g_pq; pthread_mutex_t g_pq_mu = PTHREAD_MUTEX_INITIALIZER;   // host 3.5.4: fila so de apresentar (0 = nao ha, usa V.q)\n'
+              'VkQueue g_ppq; pthread_mutex_t g_ppq_mu = PTHREAD_MUTEX_INITIALIZER;   // host 3.5.4: fila so de apresentar (0 = nao ha, usa V.q)\n'
               'pthread_mutex_t g_vk_queue_mu = PTHREAD_MUTEX_INITIALIZER;')
           sub('gfx_vk_core.c',
               '    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, V.qf, 1, &prio};\n',
@@ -1543,7 +1543,7 @@ jobs:
           sub('gfx_vk_core.c',
               '    vkGetDeviceQueue(V.dev, V.qf, 0, &V.q);\n',
               '    vkGetDeviceQueue(V.dev, V.qf, 0, &V.q);\n'
-              '    if (qcount == 2) { vkGetDeviceQueue(V.dev, V.qf, 1, &g_pq); VKLOG("[diag354] fila propria para apresentar: ligada"); }\n')
+              '    if (qcount == 2) { vkGetDeviceQueue(V.dev, V.qf, 1, &g_ppq); VKLOG("[diag354] fila propria para apresentar: ligada"); }\n')
 
           # 2) gfx_vk_core.c: mede a espera do jogo para entrar na fila (submit do jogo)
           sub('gfx_vk_core.c',
@@ -1556,13 +1556,13 @@ jobs:
           F = 'gfx_vk_present.c'
           sub(F,
               '    r = vkQueuePresentKHR(V.q, &pi);\n',
-              '    extern VkQueue g_pq; extern pthread_mutex_t g_pq_mu;   // host 3.5.4\n'
-              '    if (g_pq) { pthread_mutex_unlock(&g_vk_queue_mu); pthread_mutex_lock(&g_pq_mu); r = vkQueuePresentKHR(g_pq, &pi); }   // a fila do jogo fica livre durante o present\n'
+              '    extern VkQueue g_ppq; extern pthread_mutex_t g_ppq_mu;   // host 3.5.4\n'
+              '    if (g_ppq) { pthread_mutex_unlock(&g_vk_queue_mu); pthread_mutex_lock(&g_ppq_mu); r = vkQueuePresentKHR(g_ppq, &pi); }   // a fila do jogo fica livre durante o present\n'
               '    else r = vkQueuePresentKHR(V.q, &pi);\n')
           sub(F,
               '    if (V.has_dtiming && r >= 0) present_time_map(ptm.presentID, ticket);\n    pthread_mutex_unlock(&g_vk_queue_mu);\n',
               '    if (V.has_dtiming && r >= 0) present_time_map(ptm.presentID, ticket);\n'
-              '    if (g_pq) pthread_mutex_unlock(&g_pq_mu); else pthread_mutex_unlock(&g_vk_queue_mu);   // host 3.5.4\n')
+              '    if (g_ppq) pthread_mutex_unlock(&g_ppq_mu); else pthread_mutex_unlock(&g_vk_queue_mu);   // host 3.5.4\n')
           print('patch354 ok')
           PYEOF16
           python3 /tmp/native_patch354.py nxnative/dm/android
