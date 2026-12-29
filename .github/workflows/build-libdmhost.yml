@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.2'
+        default: '3.5.3'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1467,6 +1467,56 @@ jobs:
           print('patch352 ok')
           PYEOF14
           python3 /tmp/native_patch352.py nxnative/dm/android
+          cat > /tmp/native_patch353.py <<'PYEOF15'
+          # native_patch353.py - host 3.5.3: mede quanto tempo o jogo espera em cada etapa de apresentar o quadro (fences, acquire, present)
+          # e, se pedido (DM_VK_ACQUIRE_MS), larga o quadro em vez de ficar parado esperando o Android liberar a tela
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          F = 'gfx_vk_present.c'
+
+          # 1) relogio e variaveis de tempo no inicio de present_window
+          sub(F,
+              '    uint32_t k = g_pi++ % 8;\n    vkWaitForFences(V.dev, 1, &g_pfence[k], 1, UINT64_MAX);\n    static uint32_t max_inflight;',
+              '    uint32_t k = g_pi++ % 8;\n'
+              '    double d353_t0 = d353_now();   // host 3.5.3: inicio (para medir as esperas)\n'
+              '    vkWaitForFences(V.dev, 1, &g_pfence[k], 1, UINT64_MAX);\n'
+              '    static uint32_t max_inflight;')
+
+          # 2) funcao d353_now antes de present_window
+          sub(F,
+              'static void present_window(vkimg_t *im, const int crop[4], double period, uint64_t ticket) {',
+              'static double d353_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6; }   // host 3.5.3: ms\n'
+              'static void present_window(vkimg_t *im, const int crop[4], double period, uint64_t ticket) {')
+
+          # 3) acquire cronometrado e com limite de tempo opcional
+          sub(F,
+              '    uint32_t idx; VkResult r = vkAcquireNextImageKHR(V.dev, g_swap, UINT64_MAX, g_acq[k], VK_NULL_HANDLE, &idx);\n',
+              '    double d353_t1 = d353_now();   // depois das esperas de fence\n'
+              '    static long long acq_ns = -2; if (acq_ns == -2) { const char *e = getenv("DM_VK_ACQUIRE_MS"); acq_ns = e && atoi(e) > 0 ? (long long)atoi(e) * 1000000LL : -1; }   // -1 = esperar sempre (padrao)\n'
+              '    uint32_t idx; VkResult r = vkAcquireNextImageKHR(V.dev, g_swap, acq_ns > 0 ? (uint64_t)acq_ns : UINT64_MAX, g_acq[k], VK_NULL_HANDLE, &idx);\n'
+              '    if (r == VK_TIMEOUT || r == VK_NOT_READY) { static int dd; if (dd++ < 100) VKLOG("[diag353] acquire demorou mais de %lld ms: quadro largado (frame %llu)", acq_ns / 1000000LL, (unsigned long long)ticket); return; }   // largou o quadro\n'
+              '    double d353_t2 = d353_now();   // depois do acquire\n')
+
+          # 4) present cronometrado e log quando alguma etapa passa de 50 ms
+          sub(F,
+              '    r = vkQueuePresentKHR(V.q, &pi);\n',
+              '    double d353_t3 = d353_now();   // antes do present\n'
+              '    r = vkQueuePresentKHR(V.q, &pi);\n'
+              '    { double t4 = d353_now(); double wf = d353_t1 - d353_t0, wa = d353_t2 - d353_t1, wp = t4 - d353_t3;\n'
+              '      static int dl; if ((wf > 50 || wa > 50 || wp > 50) && dl++ < 400) VKLOG("[diag353] espera longa: fences %.0f ms, acquire %.0f ms, present %.0f ms (frame %llu, imagens %d)", wf, wa, wp, (unsigned long long)ticket, (int)g_nimg353); }\n')
+
+          # 5) numero de imagens do swapchain (variavel que ja existe) so para o log
+          sub(F, '(int)g_nimg353', '(int)g_nsimg')
+          print('patch353 ok')
+          PYEOF15
+          python3 /tmp/native_patch353.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
