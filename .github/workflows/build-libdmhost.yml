@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5'
+        default: '3.5.1'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1387,6 +1387,58 @@ jobs:
           print('patch35 ok')
           PYEOF12
           python3 /tmp/native_patch35.py nxnative/dm/android
+          cat > /tmp/native_patch351.py <<'PYEOF13'
+          # native_patch351.py - host 3.5.1: contador do overlay certo com frame gen; DM_LSFG_ASYNC=1 (sem espera bloqueante); pacer com pausa menor
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          # 1) overlay de FPS: com frame gen ligado conta os quadros entregues (reais + gerados), igual ao Game Time; os quadros gerados nao tem hora de exibicao registrada
+          sub('gfx_vk_present.c',
+              'static void ov_fps(VkCommandBuffer cb, int64_t now) {',
+              'static _Atomic int g_fg_on;   // host 3.5.1: set by the present thread every frame: frame generation is on\n'
+              'static void ov_fps(VkCommandBuffer cb, int64_t now) {')
+          sub('gfx_vk_present.c',
+              '    int want = V.has_dtiming && g_pres_recorded > 60;',
+              '    int want = V.has_dtiming && g_pres_recorded > 60 && !atomic_load(&g_fg_on);   // (with frame generation the generated frames have no display time: count the delivered ones)')
+          sub('gfx_vk_present.c',
+              '            int fg_n = vk_fg_frame(e.im, fg_gen, &fg_hold, vsync_ns);',
+              '            { extern int vk_fg_get_mode(void); atomic_store(&g_fg_on, vk_fg_get_mode() != 0); }\n'
+              '            int fg_n = vk_fg_frame(e.im, fg_gen, &fg_hold, vsync_ns);')
+
+          # 2) frame gen sem espera bloqueante (DM_LSFG_ASYNC=1, desligado por padrao): barreiras globais no comeco e no fim do trabalho garantem a ordem na fila
+          sub('lsfg/lsfg_present.c',
+              '    if (vkBeginCommandBuffer(F.cb, &bi)) return 0;\n',
+              '    if (vkBeginCommandBuffer(F.cb, &bi)) return 0;\n'
+              '    static int x_async = -1; if (x_async < 0) x_async = env_int("DM_LSFG_ASYNC", 0);   // host 3.5.1: 1 = the present thread does not wait for the frame gen work (the queue order does)\n'
+              '    VkMemoryBarrier x_mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};\n'
+              '    if (x_async) vkCmdPipelineBarrier(F.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &x_mb, 0, NULL, 0, NULL);   // earlier presents that read the outputs finish first\n')
+          sub('lsfg/lsfg_present.c',
+              '    if (vkEndCommandBuffer(F.cb)) return 0;\n',
+              '    if (x_async) vkCmdPipelineBarrier(F.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &x_mb, 0, NULL, 0, NULL);   // later work on the queue (the presents of the generated frames) waits for this\n'
+              '    if (vkEndCommandBuffer(F.cb)) return 0;\n')
+          sub('lsfg/lsfg_present.c',
+              '    vkWaitForFences(V.dev, 1, &F.fence, VK_TRUE, UINT64_MAX);\n    clock_gettime(CLOCK_MONOTONIC, &x_t1);',
+              '    if (!x_async) vkWaitForFences(V.dev, 1, &F.fence, VK_TRUE, UINT64_MAX);   // (the next call waits for this fence before it reuses the buffers)\n    clock_gettime(CLOCK_MONOTONIC, &x_t1);')
+
+          # 3) pacer: depois de uma pausa o gerador espera 0,3 s em vez de 1 s (DM_LSFG_STAB_MS muda o valor)
+          sub('lsfg/lsfg_pacer.c',
+              '#define STABILIZATION_DURATION 1.0\n',
+              '#include <stdlib.h>\n'
+              'static double stab_dur(void) {   // host 3.5.1: how long generation waits after a hitch (Eden: 1 s)\n'
+              '    static double v = -1;\n'
+              '    if (v < 0) { const char *e = getenv("DM_LSFG_STAB_MS"); v = e && *e ? atof(e) / 1000.0 : 0.3; if (v < 0.05) v = 0.05; if (v > 3.0) v = 3.0; }\n'
+              '    return v;\n'
+              '}\n'
+              '#define STABILIZATION_DURATION stab_dur()\n')
+          print('patch351 ok')
+          PYEOF13
+          python3 /tmp/native_patch351.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
