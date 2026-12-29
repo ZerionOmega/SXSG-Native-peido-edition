@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.3'
+        default: '3.5.4'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1517,6 +1517,55 @@ jobs:
           print('patch353 ok')
           PYEOF15
           python3 /tmp/native_patch353.py nxnative/dm/android
+          cat > /tmp/native_patch354.py <<'PYEOF16'
+          # native_patch354.py - host 3.5.4: fila propria so para apresentar o quadro (DM_VK_PRESENT_QUEUE=1) + medida da espera do jogo pela fila
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          # 1) gfx_vk_core.c: variaveis da segunda fila e criacao do device com 2 filas quando pedido e possivel
+          sub('gfx_vk_core.c',
+              'pthread_mutex_t g_vk_queue_mu = PTHREAD_MUTEX_INITIALIZER;',
+              'VkQueue g_pq; pthread_mutex_t g_pq_mu = PTHREAD_MUTEX_INITIALIZER;   // host 3.5.4: fila so de apresentar (0 = nao ha, usa V.q)\n'
+              'pthread_mutex_t g_vk_queue_mu = PTHREAD_MUTEX_INITIALIZER;')
+          sub('gfx_vk_core.c',
+              '    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, V.qf, 1, &prio};\n',
+              '    // host 3.5.4: DM_VK_PRESENT_QUEUE=1 pede uma segunda fila da mesma familia, so para vkQueuePresentKHR (se o driver tiver)\n'
+              '    uint32_t qcount = 1;\n'
+              '    { const char *e = getenv("DM_VK_PRESENT_QUEUE"); if (e && atoi(e)) { uint32_t n2 = 0; vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &n2, NULL); VkQueueFamilyProperties *p2 = calloc(n2 ? n2 : 1, sizeof *p2); vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &n2, p2); if (V.qf < n2 && p2[V.qf].queueCount >= 2) qcount = 2; else VKLOG("[diag354] o driver so tem 1 fila nessa familia: DM_VK_PRESENT_QUEUE sem efeito"); free(p2); } }\n'
+              '    float prio2[2] = {1, 1}; (void)prio;\n'
+              '    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, V.qf, qcount, prio2};\n')
+          sub('gfx_vk_core.c',
+              '    vkGetDeviceQueue(V.dev, V.qf, 0, &V.q);\n',
+              '    vkGetDeviceQueue(V.dev, V.qf, 0, &V.q);\n'
+              '    if (qcount == 2) { vkGetDeviceQueue(V.dev, V.qf, 1, &g_pq); VKLOG("[diag354] fila propria para apresentar: ligada"); }\n')
+
+          # 2) gfx_vk_core.c: mede a espera do jogo para entrar na fila (submit do jogo)
+          sub('gfx_vk_core.c',
+              'clock_gettime(CLOCK_MONOTONIC, &t0); pthread_mutex_lock(&g_vk_queue_mu); VkResult r = vkQueueSubmit(V.q, 1, &si, fe);',
+              'clock_gettime(CLOCK_MONOTONIC, &t0); pthread_mutex_lock(&g_vk_queue_mu);\n'
+              '    { struct timespec tl; clock_gettime(CLOCK_MONOTONIC, &tl); double w = (tl.tv_sec - t0.tv_sec) * 1000.0 + (tl.tv_nsec - t0.tv_nsec) / 1e6; static int dm; if (w > 30 && dm++ < 300) VKLOG("[diag354] o jogo esperou %.0f ms para entrar na fila da GPU", w); }   // host 3.5.4\n'
+              '    VkResult r = vkQueueSubmit(V.q, 1, &si, fe);')
+
+          # 3) gfx_vk_present.c: present na fila propria, com mutex proprio
+          F = 'gfx_vk_present.c'
+          sub(F,
+              '    r = vkQueuePresentKHR(V.q, &pi);\n',
+              '    extern VkQueue g_pq; extern pthread_mutex_t g_pq_mu;   // host 3.5.4\n'
+              '    if (g_pq) { pthread_mutex_unlock(&g_vk_queue_mu); pthread_mutex_lock(&g_pq_mu); r = vkQueuePresentKHR(g_pq, &pi); }   // a fila do jogo fica livre durante o present\n'
+              '    else r = vkQueuePresentKHR(V.q, &pi);\n')
+          sub(F,
+              '    if (V.has_dtiming && r >= 0) present_time_map(ptm.presentID, ticket);\n    pthread_mutex_unlock(&g_vk_queue_mu);\n',
+              '    if (V.has_dtiming && r >= 0) present_time_map(ptm.presentID, ticket);\n'
+              '    if (g_pq) pthread_mutex_unlock(&g_pq_mu); else pthread_mutex_unlock(&g_vk_queue_mu);   // host 3.5.4\n')
+          print('patch354 ok')
+          PYEOF16
+          python3 /tmp/native_patch354.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
