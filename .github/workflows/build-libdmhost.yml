@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.1'
+        default: '3.5.2'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1439,6 +1439,34 @@ jobs:
           print('patch351 ok')
           PYEOF13
           python3 /tmp/native_patch351.py nxnative/dm/android
+          cat > /tmp/native_patch352.py <<'PYEOF14'
+          # native_patch352.py - host 3.5.2: planos de video (Y 1280x720 R8, UV 640x360 RG8) comecam neutros em vez de zero (zero em YUV = verde)
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          sub('gfx_vk_tex.c',
+              '    else { VkClearColorValue z = {{0, 0, 0, 0}}; vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r); }\n    VkMemoryBarrier mb',
+              '    else {\n'
+              '        VkClearColorValue z = {{0, 0, 0, 0}};\n'
+              '        // host 3.5.2: the movie decoder fills these two planes late; until the first decoded frame they read 0 = Y 0, U 0, V 0 = bright green (the green ball at the start of Space Colony Ark act 1).\n'
+              '        // Start them as black video (Y 16, U and V 128). Only these exact sizes, never a render target. DM_X_YUVNEUTRAL=0 turns this off.\n'
+              '        static int yuv = -1; if (yuv < 0) { const char *e = getenv("DM_X_YUVNEUTRAL"); yuv = !(e && !atoi(e)); }\n'
+              '        if (yuv && !(im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {\n'
+              '            if (im->nvn_format == 0x1 && im->w == 1280 && im->h == 720) z.float32[0] = 16.0f / 255.0f;\n'
+              '            else if (im->nvn_format == 0xd && im->w == 640 && im->h == 360) { z.float32[0] = 0.5f; z.float32[1] = 0.5f; }\n'
+              '        }\n'
+              '        vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);\n'
+              '    }\n'
+              '    VkMemoryBarrier mb')
+          print('patch352 ok')
+          PYEOF14
+          python3 /tmp/native_patch352.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
