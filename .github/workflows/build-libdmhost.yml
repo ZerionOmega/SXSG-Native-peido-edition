@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.7'
+        default: '3.5.8'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1681,6 +1681,44 @@ jobs:
           print('patch357 ok')
           PYEOF19
           python3 /tmp/native_patch357.py nxnative/dm/android
+          cat > /tmp/native_patch358.py <<'PYEOF20'
+          # native_patch358.py - host 3.5.8: DM_WINDOW_RATE escolhe como o jogo pede a taxa de quadros ao Android (para testar se a troca de modo da tela causa os pretos)
+          #   (nao definido) = como antes (FIXED_SOURCE + trocar modo SEMPRE, quando fps > 60)
+          #   off      = nao pede nada ao Android (ele escolhe sozinho)
+          #   default  = pede com compatibilidade DEFAULT, sem forcar troca de modo (como um jogo comum)
+          #   seamless = FIXED_SOURCE, mas so troca de modo se a troca for sem corte (ONLY_IF_SEAMLESS)
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          F = 'perf_android.c'
+
+          # 1) le DM_WINDOW_RATE no inicio da funcao e trata off
+          sub(F,
+              '    if (!w || fps <= 0) return;\n    int r;\n    if (fps > 60 && __builtin_available(android 31, *)) {\n',
+              '    if (!w || fps <= 0) return;\n'
+              '    int r;\n'
+              '    const char *d358 = getenv("DM_WINDOW_RATE");   // host 3.5.8: modo de pedir a taxa (off, default, seamless)\n'
+              '    if (d358 && !strcmp(d358, "off")) { static int logged358; if (!logged358++) LOG("[diag358] DM_WINDOW_RATE=off: o jogo nao pede taxa de quadros ao Android"); return; }\n'
+              '    if (d358 && !strcmp(d358, "default")) {\n'
+              '        r = ANativeWindow_setFrameRate(w, (float)fps, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);\n'
+              '        LOG("[diag358] DM_WINDOW_RATE=default: %.0f fps, compatibilidade DEFAULT%s", fps, r ? " refused" : "");\n'
+              '        return;\n'
+              '    }\n'
+              '    if (d358 && !strcmp(d358, "seamless") && __builtin_available(android 31, *)) {\n'
+              '        r = ANativeWindow_setFrameRateWithChangeStrategy(w, (float)fps, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);\n'
+              '        LOG("[diag358] DM_WINDOW_RATE=seamless: %.0f fps, so troca de modo sem corte%s", fps, r ? " refused" : "");\n'
+              '        return;\n'
+              '    }\n'
+              '    if (fps > 60 && __builtin_available(android 31, *)) {\n')
+          print('patch358 ok')
+          PYEOF20
+          python3 /tmp/native_patch358.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
