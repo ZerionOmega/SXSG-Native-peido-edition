@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.8'
+        default: '3.5.9'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1719,6 +1719,34 @@ jobs:
           print('patch358 ok')
           PYEOF20
           python3 /tmp/native_patch358.py nxnative/dm/android
+          cat > /tmp/native_patch359.py <<'PYEOF21'
+          # native_patch359.py - host 3.5.9: DM_MODE_LOCK=0 desliga o travamento do modo da tela pelo Java (preferredDisplayModeId / preferredRefreshRate)
+          # (para testar se esse travamento causa os pretos com volume, barra de notificacoes e notificacoes)
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          F = 'front_android.c'
+
+          # 1) funcao que trava o modo da tela: sai cedo se DM_MODE_LOCK=0
+          sub(F,
+              'static void front_apply_display_mode_ui(ANativeActivity *act, int target_hz) {\n    if (!act || !act->vm || !act->clazz) return;\n',
+              'static void front_apply_display_mode_ui(ANativeActivity *act, int target_hz) {\n    if (!act || !act->vm || !act->clazz) return;\n'
+              '    { const char *e = getenv("DM_MODE_LOCK"); if (e && !atoi(e)) { static int l359; if (!l359++) LOG("[diag359] DM_MODE_LOCK=0: o modo da tela nao e travado (ui)"); return; } }   // host 3.5.9\n')
+
+          # 2) funcao que pede a taxa pela GameActivity (Java): mesma saida
+          sub(F,
+              'static void front_call_game_activity_fps(ANativeActivity *act, float fps) {\n    if (!act || !act->vm || !act->clazz) return;\n',
+              'static void front_call_game_activity_fps(ANativeActivity *act, float fps) {\n    if (!act || !act->vm || !act->clazz) return;\n'
+              '    { const char *e = getenv("DM_MODE_LOCK"); if (e && !atoi(e)) { static int l359b; if (!l359b++) LOG("[diag359] DM_MODE_LOCK=0: a GameActivity nao pede taxa (java)"); return; } }   // host 3.5.9\n')
+          print('patch359 ok')
+          PYEOF21
+          python3 /tmp/native_patch359.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
