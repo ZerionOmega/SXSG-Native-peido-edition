@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.5'
+        default: '3.5.6'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1611,6 +1611,41 @@ jobs:
           print('patch355 ok')
           PYEOF17
           python3 /tmp/native_patch355.py nxnative/dm/android
+          cat > /tmp/native_patch356.py <<'PYEOF18'
+          # native_patch356.py - host 3.5.6: escolha do "composite alpha" da tela (DM_VK_COMPOSITE_ALPHA=opaque|inherit) + log do que foi usado
+          # hipotese: com a barra/volume/Game Time na tela o Android recompoe a imagem e passa a usar o canal alfa do jogo (alfa 0 = transparente = preto)
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          F = 'gfx_vk_present.c'
+
+          # 1) calcula o composite alpha antes de montar o VkSwapchainCreateInfoKHR
+          sub(F,
+              '    VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL, 0, g_surf, n, g_sfmt,',
+              '    // host 3.5.6: DM_VK_COMPOSITE_ALPHA=opaque ignora o alfa do jogo; =inherit usa o do Android (padrao antigo)\n'
+              '    VkCompositeAlphaFlagBitsKHR d356_ca = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;\n'
+              '    { const char *e = getenv("DM_VK_COMPOSITE_ALPHA"); if (e && !strcasecmp(e, "opaque") && (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)) d356_ca = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; }\n'
+              '    VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL, 0, g_surf, n, g_sfmt,')
+
+          # 2) usa a variavel no lugar da expressao antiga
+          sub(F,
+              '        (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, pmode, 1, VK_NULL_HANDLE};\n',
+              '        d356_ca, pmode, 1, VK_NULL_HANDLE};\n')
+
+          # 3) log do que foi escolhido (e do que o Android oferece)
+          sub(F,
+              '    g_nsimg = 8; vkGetSwapchainImagesKHR(V.dev, g_swap, &g_nsimg, g_simg);\n',
+              '    VKLOG("[diag356] composite alpha usado: %s (oferecidos: mascara %#x; 1=opaque 2=pre-multiplied 4=post-multiplied 8=inherit)", d356_ca == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? "OPAQUE" : "INHERIT", (unsigned)caps.supportedCompositeAlpha);\n'
+              '    g_nsimg = 8; vkGetSwapchainImagesKHR(V.dev, g_swap, &g_nsimg, g_simg);\n')
+          print('patch356 ok')
+          PYEOF18
+          python3 /tmp/native_patch356.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
