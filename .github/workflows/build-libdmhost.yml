@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.6'
+        default: '3.5.7'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1646,6 +1646,41 @@ jobs:
           print('patch356 ok')
           PYEOF18
           python3 /tmp/native_patch356.py nxnative/dm/android
+          cat > /tmp/native_patch357.py <<'PYEOF19'
+          # native_patch357.py - host 3.5.7: DM_VK_SWAP_COLORONLY=1 cria as imagens da tela so com COLOR_ATTACHMENT (como o BOTW recomp), sem TRANSFER_DST
+          # (so vale com o upscaler ligado: o desenho final entra por um render pass; sem pre-rotacao, que precisaria de copia)
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          F = 'gfx_vk_present.c'
+
+          # 1) decide se usa so COLOR_ATTACHMENT; so com upscaler pronto (cas) e sem pre-rotacao
+          sub(F,
+              '    g_pre = want && turn && (caps.supportedTransforms & turn) && can_pre ? turn : VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;\n',
+              '    // host 3.5.7: DM_VK_SWAP_COLORONLY=1 (so com o upscaler ligado, que desenha por render pass) tira TRANSFER_DST das imagens da tela e a pre-rotacao\n'
+              '    int d357 = 0; { const char *e = getenv("DM_VK_SWAP_COLORONLY"); if (e && atoi(e) && cas_enabled() && cas_setup() && (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) d357 = 1; }\n'
+              '    if (d357) want = 0;\n'
+              '    g_pre = want && turn && (caps.supportedTransforms & turn) && can_pre ? turn : VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;\n')
+
+          # 2) usa a flag escolhida
+          sub(F,
+              '        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, g_pre,\n',
+              '        d357 ? (VkImageUsageFlags)VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : (VkImageUsageFlags)(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), VK_SHARING_MODE_EXCLUSIVE, 0, NULL, g_pre,\n')
+
+          # 3) log
+          sub(F,
+              '    VKLOG("[diag356] composite alpha usado:',
+              '    VKLOG("[diag357] imagens da tela: %s", d357 ? "so COLOR_ATTACHMENT (DM_VK_SWAP_COLORONLY=1)" : "TRANSFER_DST + COLOR_ATTACHMENT (padrao)");\n'
+              '    VKLOG("[diag356] composite alpha usado:')
+          print('patch357 ok')
+          PYEOF19
+          python3 /tmp/native_patch357.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
