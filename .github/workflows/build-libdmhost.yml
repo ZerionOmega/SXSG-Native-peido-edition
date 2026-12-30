@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.10'
+        default: '3.5.11'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1780,6 +1780,25 @@ jobs:
           print('patch3510 ok')
           PYEOF22
           python3 /tmp/native_patch3510.py nxnative/dm/android
+          cat > /tmp/native_patch3511.py <<'PYEOF23'
+          # native_patch3511.py - host 3.5.11: tira o driver Turnip embutido do app (ele causava as piscadas). O jogo passa a usar sempre o Vulkan do sistema.
+          # DM_TURNIP=1 no env.txt traz o Turnip de volta (so para teste). Drivers personalizados escolhidos por caminho nao sao afetados.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          sub('front_android.c',
+              '    atomic_store(&g_turnip_allowed, has_adrenotools && g_turnip_driver[0] && turnip_supported_device());\n',
+              '    { const char *t3511 = getenv("DM_TURNIP"); if (!(t3511 && atoi(t3511))) { g_turnip_driver[0] = 0; LOG("[diag3511] Turnip embutido desligado: o jogo usa o Vulkan do sistema (DM_TURNIP=1 traz de volta)"); } }   // host 3.5.11\n'
+              '    atomic_store(&g_turnip_allowed, has_adrenotools && g_turnip_driver[0] && turnip_supported_device());\n')
+          print('patch3511 ok')
+          PYEOF23
+          python3 /tmp/native_patch3511.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
