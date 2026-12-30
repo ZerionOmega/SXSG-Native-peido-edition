@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.9'
+        default: '3.5.10'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1747,6 +1747,39 @@ jobs:
           print('patch359 ok')
           PYEOF21
           python3 /tmp/native_patch359.py nxnative/dm/android
+          cat > /tmp/native_patch3510.py <<'PYEOF22'
+          # native_patch3510.py - host 3.5.10: DM_VK_ALPHA_OPAQUE=1 faz a imagem final do upscaler sair com alfa = 1 (opaca) em todos os pixels
+          # Ideia: com a barra do Android translucida/borrada, o SurfaceFlinger usa o alfa do quadro do jogo; se o alfa for < 1 o jogo "some" (preto).
+          # Como: a passada final comeca com CLEAR (0,0,0,1) e o pipeline do upscaler escreve so R, G e B (mascara 0x7), entao o alfa fica 1.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(fn, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              p = os.path.join(d, fn)   # caminho do arquivo
+              s = open(p, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (fn, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(p, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          F = 'gfx_vk_present.c'
+
+          # 1) pipeline do upscaler: mascara de escrita so RGB quando a opcao esta ligada
+          sub(F,
+              '        VkPipelineColorBlendAttachmentState ba = {0, 0, 0, 0, 0, 0, 0, 0xf};\n        VkPipelineColorBlendStateCreateInfo cbs = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, 0, 0, 1, &ba};\n        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};\n        VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dyn};\n        VkPipelineRenderingCreateInfo rci',
+              '        const char *e3510 = getenv("DM_VK_ALPHA_OPAQUE");   // host 3.5.10\n'
+              '        VkPipelineColorBlendAttachmentState ba = {0, 0, 0, 0, 0, 0, 0, (e3510 && atoi(e3510)) ? 0x7 : 0xf};\n'
+              '        VkPipelineColorBlendStateCreateInfo cbs = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, 0, 0, 1, &ba};\n'
+              '        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};\n'
+              '        VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dyn};\n'
+              '        VkPipelineRenderingCreateInfo rci')
+
+          # 2) passada final: sempre CLEAR (0,0,0,1) quando a opcao esta ligada
+          sub(F,
+              '        int borders = (dx > 0 || dy > 0 || dw < (int)g_sext.width || dh < (int)g_sext.height);\n',
+              '        int borders = (dx > 0 || dy > 0 || dw < (int)g_sext.width || dh < (int)g_sext.height);\n'
+              '        { static int a3510 = -1; if (a3510 < 0) { const char *e = getenv("DM_VK_ALPHA_OPAQUE"); a3510 = e && atoi(e); VKLOG("[diag3510] DM_VK_ALPHA_OPAQUE=%d: alfa final %s", a3510, a3510 ? "forcado a 1 (so RGB escrito)" : "como antes"); } if (a3510) borders = 1; }   // host 3.5.10: borders=1 faz a passada comecar com CLEAR alfa 1\n')
+          print('patch3510 ok')
+          PYEOF22
+          python3 /tmp/native_patch3510.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
