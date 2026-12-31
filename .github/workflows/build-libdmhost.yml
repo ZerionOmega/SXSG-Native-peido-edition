@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '4.1'
+        default: '4.2'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1973,6 +1973,68 @@ jobs:
           print('patch410 ok')
           PYEOF26
           python3 /tmp/native_patch410.py nxnative/dm/android
+          cat > /tmp/native_patch420.py <<'PYEOF27'
+          # native_patch420.py - host 4.2: DM_SXS_UI=<altura da cena, ex. 360>, junto com DM_SXS_VIEW=<altura da view, ex. 1080>.
+          # A janela do jogo fica do tamanho da view (1920x1080); o jogo desenha a interface (HUD, menus, texto) NELA, mas com viewport/scissor do tamanho da cena (640x360),
+          # e copia a cena para o canto dela. Aqui: desenhos e copias cujo destino e a janela ganham o tamanho certo (x fator = view/cena), assim a interface sai em resolucao
+          # da view (nitida) e a cena 3D continua em 640x360 (ampliada na copia). Sem DM_SXS_UI nada muda.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(path, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              s = open(path, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (path, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          ST = os.path.join(d, 'gfx_vk_exec_state.inc')     # estado do NVN e funcoes auxiliares
+          DR = os.path.join(d, 'gfx_vk_exec_draws.inc')     # viewport/scissor dos desenhos
+          PA = os.path.join(d, 'gfx_vk_exec_passes.inc')    # scissor_rect
+          CO = os.path.join(d, 'gfx_vk_exec_copies.inc')    # copias textura -> textura
+          T = os.path.normpath(os.path.join(d, '..', 'settings.tsv'))
+
+          # 1) funcoes auxiliares: fator view/cena e teste "este alvo e a janela do jogo?"
+          sub(ST, 'static void x_read(void) { cpu_ready_config();',
+              '// host 4.2: DM_SXS_UI=<altura da cena> com DM_SXS_VIEW=<altura da view>: fator = view/cena; a janela do jogo tem o tamanho da view\n'
+              'static float g_sxs_k; static uint32_t g_sxs_vw, g_sxs_vh;\n'
+              'static float sxs_k(void) {\n'
+              '    static int init;\n'
+              '    if (!init) { init = 1; const char *eu = getenv("DM_SXS_UI"), *ev = getenv("DM_SXS_VIEW"); int sh = eu ? atoi(eu) : 0, wh = ev ? atoi(ev) : 0;\n'
+              '        if (sh > 0 && wh > sh) { g_sxs_k = (float)wh / (float)sh; g_sxs_vh = (uint32_t)wh; g_sxs_vw = (uint32_t)(wh * 16 / 9); }\n'
+              '        VKLOG("[diag42] DM_SXS_UI=%d DM_SXS_VIEW=%d: fator %.3f, janela %ux%u%s", sh, wh, g_sxs_k, g_sxs_vw, g_sxs_vh, g_sxs_k > 0 ? "" : " (desligado)"); }\n'
+              '    return g_sxs_k;\n'
+              '}\n'
+              'static int sxs_is_win(uint32_t w, uint32_t h) { return sxs_k() > 0 && w == g_sxs_vw && h == g_sxs_vh; }\n'
+              'static void x_read(void) { cpu_ready_config();')
+
+          # 2) viewport: se o alvo e a janela e o viewport do jogo (tamanho da cena) cabe depois de ampliar, amplia
+          sub(DR, '        if (w == 0 && h == 0) { w = (float)S.pass_w; h = (float)S.pass_h; }\n',
+              '        { float kk = sxs_k(); if (kk > 0 && sxs_is_win(S.pass_w, S.pass_h) && (w != 0 || h != 0) && x + w * kk <= (float)S.pass_w + 0.5f && y + h * kk <= (float)S.pass_h + 0.5f) {   // host 4.2\n'
+              '            static int said; if (said < 8) { said++; VKLOG("[diag42] viewport da janela %ux%u: %.0f,%.0f %.0fx%.0f -> x%.2f", S.pass_w, S.pass_h, x, y, w, h, kk); }\n'
+              '            x *= kk; y *= kk; w *= kk; h *= kk; } }\n'
+              '        if (w == 0 && h == 0) { w = (float)S.pass_w; h = (float)S.pass_h; }\n')
+
+          # 3) scissor: o mesmo fator, no mesmo caso
+          sub(PA, '        int64_t sx = S.sc.x, sy = S.sc.y, sx1 = (int64_t)S.sc.x + S.sc.w, sy1 = (int64_t)S.sc.y + S.sc.h;\n',
+              '        int64_t sx = S.sc.x, sy = S.sc.y, sx1 = (int64_t)S.sc.x + S.sc.w, sy1 = (int64_t)S.sc.y + S.sc.h;\n'
+              '        { float kk = sxs_k(); if (kk > 0 && sxs_is_win(S.pass_w, S.pass_h) && (float)sx1 * kk <= (float)S.pass_w + 0.5f && (float)sy1 * kk <= (float)S.pass_h + 0.5f) {   // host 4.2\n'
+              '            sx = (int64_t)((float)sx * kk); sy = (int64_t)((float)sy * kk); sx1 = (int64_t)((float)sx1 * kk + 0.5f); sy1 = (int64_t)((float)sy1 * kk + 0.5f); } }\n')
+
+          # 4) copia da cena para a janela: destino ampliado (filtro linear)
+          sub(CO, '    p_copy_t2t k = *c; c = &k; d->gpu_w = 1;\n',
+              '    p_copy_t2t k = *c; c = &k; d->gpu_w = 1;\n'
+              '    { float kk = sxs_k(); if (kk > 0 && sxs_is_win(d->w, d->h) && s->w < d->w && s != d && !(k.flags & DM_COPY_RESOLVE)) {   // host 4.2: a cena (640x360) vai ampliada para a janela\n'
+              '        static int said; if (said < 8) { said++; VKLOG("[diag42] copia para a janela %ux%u: origem %ux%u regiao %dx%d -> destino %d,%d %dx%d x%.2f", d->w, d->h, s->w, s->h, k.sr.width, k.sr.height, k.dr.xoffset, k.dr.yoffset, k.dr.width, k.dr.height, kk); }\n'
+              '        k.dr.xoffset = (int32_t)(k.dr.xoffset * kk); k.dr.yoffset = (int32_t)(k.dr.yoffset * kk); k.dr.width = (int32_t)(k.dr.width * kk + 0.5f); k.dr.height = (int32_t)(k.dr.height * kk + 0.5f); k.flags |= 1; } }\n')
+
+          # 5) registro da opcao
+          s = open(T, encoding='utf-8').read()
+          if not s.endswith('\n'): s += '\n'
+          if '\nDM_SXS_UI\t' not in '\n' + s:
+              s += 'DM_SXS_UI\tint\t\tdebug\tstart\tgfx_vk_exec.c\tShadow only, with DM_SXS_VIEW: height of the 3D scene (360); draws and copies into the game window are scaled by view/scene so the interface is drawn at the view resolution\n'
+          open(T, 'w', encoding='utf-8').write(s)
+          print('patch420 ok')
+          PYEOF27
+          python3 /tmp/native_patch420.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
