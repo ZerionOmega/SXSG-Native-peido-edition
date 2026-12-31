@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '4.0'
+        default: '4.1'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1931,6 +1931,48 @@ jobs:
           print('patch400 ok')
           PYEOF25
           python3 /tmp/native_patch400.py nxnative/dm/android
+          cat > /tmp/native_patch410.py <<'PYEOF26'
+          # native_patch410.py - host 4.1: (1) conserta o corte da imagem quando DM_SXS_VIEW esta ativo; (2) DM_SYSTEM_VK=1 forca o Vulkan do sistema
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(path, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              s = open(path, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (path, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          P = os.path.join(d, 'gfx_vk_present.c')   # apresentacao da imagem
+          F = os.path.join(d, 'front_android.c')    # selecao de driver
+          T = os.path.normpath(os.path.join(d, '..', 'settings.tsv'))
+
+          # 1) o jogo marca o recorte (crop) da janela com o tamanho da CENA (640x360), mas a imagem agora tem o tamanho da VIEW (1280x720):
+          #    so o canto de cima/esquerda aparecia (o "cortado" do teste 4.0). Com DM_SXS_VIEW ativo e a imagem do tamanho da view, mostra a imagem inteira.
+          sub(P,
+              '    return present_enqueue(im, crop, n, period);\n}\n',
+              '    // host 4.1: com DM_SXS_VIEW, a imagem tem a altura da view; o recorte do jogo (tamanho da cena) cortaria o quadro. Mostra a imagem toda.\n'
+              '    static int sxv = -1; static int fcrop[4];\n'
+              '    if (sxv < 0) { const char *ev = getenv("DM_SXS_VIEW"); sxv = ev ? atoi(ev) : 0; }\n'
+              '    if (sxv > 0 && im && (int)im->h == sxv && !(crop && crop[2] >= (int)im->w && crop[3] >= (int)im->h)) {\n'
+              '        static int said; if (!said) { said = 1; VKLOG("[diag41] recorte do jogo %dx%d ignorado: mostrando a imagem inteira %ux%u", crop ? crop[2] : 0, crop ? crop[3] : 0, im->w, im->h); }\n'
+              '        fcrop[0] = 0; fcrop[1] = 0; fcrop[2] = (int)im->w; fcrop[3] = (int)im->h; crop = fcrop;\n'
+              '    }\n'
+              '    return present_enqueue(im, crop, n, period);\n}\n')
+
+          # 2) DM_SYSTEM_VK=1: ignora qualquer driver escolhido (embutido ou importado) e usa o Vulkan do sistema
+          sub(F,
+              'static void graphics_driver_select(int use_custom_or_turnip, const char *custom_path, const char *custom_name) {\n',
+              'static void graphics_driver_select(int use_custom_or_turnip, const char *custom_path, const char *custom_name) {\n'
+              '    { const char *sv41 = getenv("DM_SYSTEM_VK"); if (sv41 && atoi(sv41)) { if (use_custom_or_turnip || (custom_path && custom_path[0])) LOG("[diag41] DM_SYSTEM_VK=1: driver escolhido ignorado, usando o Vulkan do sistema"); use_custom_or_turnip = 0; custom_path = NULL; custom_name = NULL; } }   // host 4.1\n')
+
+          # 3) registro das opcoes
+          s = open(T, encoding='utf-8').read()
+          if not s.endswith('\n'): s += '\n'
+          if '\nDM_SYSTEM_VK\t' not in '\n' + s:
+              s += 'DM_SYSTEM_VK\tint\t\tdebug\tstart\tfront_android.c\t1 = always use the system Vulkan driver, ignoring any bundled or imported driver chosen in the launcher\n'
+          open(T, 'w', encoding='utf-8').write(s)
+          print('patch410 ok')
+          PYEOF26
+          python3 /tmp/native_patch410.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
