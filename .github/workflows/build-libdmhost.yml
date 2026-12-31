@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '3.5.11'
+        default: '4.0'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1799,6 +1799,138 @@ jobs:
           print('patch3511 ok')
           PYEOF23
           python3 /tmp/native_patch3511.py nxnative/dm/android
+          cat > /tmp/native_patch360.py <<'PYEOF24'
+          # native_patch360.py - host 3.6: (1) armadilha de GPU lost sempre ativa (linha [GPULOST] no log + arquivo gpu-lost-DATA.txt na pasta files);
+          #                               (2) env.txt: apos o marcador #FIM, a sobra do arquivo e removida do arquivo (guardada em env.txt.sobra) a cada inicio;
+          #                               (3) as opcoes de teste dos hosts 3.5.x entram no registro settings.tsv (acaba o aviso [RED] falso).
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(path, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              s = open(path, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (path, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          FA = os.path.join(d, 'front_android.c')   # arquivo da interface Android
+          FC = os.path.join(d, 'gfx_vk_core.c')     # arquivo do nucleo Vulkan
+
+          # ---- 1) armadilha de GPU lost: a funcao fica em front_android.c (conhece a pasta files e a pasta do log)
+          TRAP = r'''// host 3.6: armadilha de GPU lost, sempre ativa. Chamada por gfx_vk_core.c logo antes do jogo morrer por device lost
+          // grava uma linha [GPULOST] no log e o arquivo gpu-lost-AAAAMMDD-HHMMSS.txt na pasta files (os ultimos 256 KB do log vao dentro dele)
+          #include <time.h>
+          void dm_gpu_lost_trap(const char *where, int res, unsigned long long frame) {
+              static _Atomic int once; if (atomic_exchange(&once, 1)) return;   // so a primeira vez
+              time_t t = time(NULL); struct tm tmv; localtime_r(&t, &tmv);   // hora local
+              char ts[32]; strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", &tmv);   // texto da hora
+              char path[700]; snprintf(path, sizeof path, "%s/gpu-lost-%s.txt", g_root, ts);   // caminho do relatorio
+              int soc = -999, bat = -999; dm_android_temps(&soc, &bat);   // temperaturas (-999 = sem leitura)
+              fflush(stderr);   // o que ja foi escrito vai para o log antes de copiarmos o final dele
+              LOG("[GPULOST] GPU perdida em %s (VkResult %d, quadro %llu, SoC %d C, bateria %d C). Relatorio: %s", where, res, frame, soc, bat, path);
+              FILE *f = fopen(path, "w");   // cria o relatorio
+              if (!f) { LOG("[GPULOST] nao consegui criar o relatorio"); return; }
+              fprintf(f, "GPU LOST (device lost)\nhora: %s\nonde: %s\nVkResult: %d\nquadro: %llu\nSoC: %d C\nbateria: %d C\n", ts, where, res, frame, soc, bat);
+              fprintf(f, "----- final do log.txt (ate 256 KB) -----\n");
+              char lp[700]; snprintf(lp, sizeof lp, "%s/log.txt", g_log_dir[0] ? g_log_dir : g_root);   // caminho do log
+              FILE *l = fopen(lp, "rb");   // abre o log
+              if (l) {
+                  fseek(l, 0, SEEK_END); long n = ftell(l); long from = n > 262144 ? n - 262144 : 0; fseek(l, from, SEEK_SET);   // so o final
+                  char b[4096]; size_t k; while ((k = fread(b, 1, sizeof b, l)) > 0) fwrite(b, 1, k, f);   // copia
+                  fclose(l);
+              } else fprintf(f, "(log.txt nao encontrado em %s)\n", lp);
+              fclose(f);
+          }
+          '''
+          sub(FA, 'static int env_hex16_ok(', TRAP + 'static int env_hex16_ok(')
+
+          # chamadas da armadilha (gfx_vk_core.c): depois dos relatorios que ja existiam e antes do die
+          CALL = '{ extern void dm_gpu_lost_trap(const char *, int, unsigned long long) __attribute__((weak)); if (dm_gpu_lost_trap) dm_gpu_lost_trap("%s", (int)r, %s); } '
+          sub(FC, 'vk_crumbs_report(); die("[vk] vkQueueSubmit (part): %d (device lost?)", r); }',
+                  'vk_crumbs_report(); ' + CALL % ('vkQueueSubmit (parte)', '0') + 'die("[vk] vkQueueSubmit (part): %d (device lost?)", r); }')
+          sub(FC, 'vk_crumbs_report(); die("[vk] vkQueueSubmit: %d (device lost?)", r); }',
+                  'vk_crumbs_report(); ' + CALL % ('vkQueueSubmit', '0') + 'die("[vk] vkQueueSubmit: %d (device lost?)", r); }')
+          sub(FC, 'vk_hang_report(-1.0, f); vk_crumbs_report(); die("[vk] GPU timeline wait did not complete: %d", r); }',
+                  'vk_hang_report(-1.0, f); vk_crumbs_report(); ' + CALL % ('espera do semaforo da GPU', '(unsigned long long)f') + 'die("[vk] GPU timeline wait did not complete: %d", r); }')
+          sub(FC, 'vk_hang_report(-1.0, c->frame); vk_crumbs_report(); die("[vk] GPU fence wait did not complete: %d", r); }',
+                  'vk_hang_report(-1.0, c->frame); vk_crumbs_report(); ' + CALL % ('espera da cerca da GPU', '(unsigned long long)c->frame') + 'die("[vk] GPU fence wait did not complete: %d", r); }')
+
+          # ---- 2) env.txt: depois do #FIM, a sobra sai do arquivo (guardada em env.txt.sobra, nada se perde)
+          sub(FA,
+              'if (fim) { size_t resto = strlen(p); LOG("[env.txt] marcador #FIM na linha %d: o resto do arquivo (%zu bytes) foi IGNORADO", fim, resto); }\n',
+              'if (fim) { size_t resto = strlen(p); LOG("[env.txt] marcador #FIM na linha %d: o resto do arquivo (%zu bytes) foi IGNORADO", fim, resto);\n'
+              '        // host 3.6: a sobra depois do #FIM (editores que nao apagam o final do arquivo deixam texto antigo ali) e retirada do arquivo e guardada ao lado\n'
+              '        int lixo = 0; for (const char *q = p; *q; q++) if (*q != \' \' && *q != \'\\t\' && *q != \'\\r\' && *q != \'\\n\') { lixo = 1; break; }   // so espacos nao conta\n'
+              '        if (lixo) {\n'
+              '            char sp[700]; snprintf(sp, sizeof sp, "%s.sobra", path);   // arquivo da sobra\n'
+              '            FILE *g = fopen(sp, "wb"); if (g) { fwrite(p, 1, resto, g); fclose(g); }   // guarda a sobra\n'
+              '            FILE *w = fopen(path, "wb");   // reescreve o env.txt so com a parte valida (ate o #FIM)\n'
+              '            if (w) { fwrite(buf, 1, (size_t)(p - buf), w); fclose(w); LOG("[env.txt] limpeza: %zu bytes de sobra depois do #FIM foram tirados do arquivo (guardados em %s)", resto, sp); }\n'
+              '            else LOG("[env.txt] limpeza: nao consegui reescrever o arquivo (sem permissao?)");\n'
+              '        }\n'
+              '    }\n')
+
+          # ---- 3) settings.tsv: registra as opcoes de teste (acaba o aviso [RED] "not in settings.tsv" falso)
+          tsv = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(d))), 'dm', 'settings.tsv') if False else os.path.normpath(os.path.join(d, '..', 'settings.tsv'))
+          rows = [
+           ('DM_WINDOW_RATE', 'str', 'debug', 'start', 'perf_android.c', 'how the window asks Android for a frame rate: off, default or seamless (unset = FIXED_SOURCE, change mode always)'),
+           ('DM_MODE_LOCK', 'bool', 'debug', 'start', 'front_android.c', '0 = the Java GameActivity does not pin the display mode (preferredDisplayModeId / preferredRefreshRate)'),
+           ('DM_VK_ALPHA_OPAQUE', 'bool', 'debug', 'start', 'gfx_vk_present.c', '1 = the upscaler writes only RGB and the final pass starts with alpha 1'),
+           ('DM_VK_SWAP_COLORONLY', 'bool', 'debug', 'start', 'gfx_vk_present.c', '1 = swapchain images with COLOR_ATTACHMENT only (needs the upscaler)'),
+           ('DM_TURNIP', 'bool', 'debug', 'start', 'front_android.c', '1 = the built-in Turnip driver may be used again (off by default since host 3.5.11)'),
+           ('DM_VK_PRESENT_QUEUE', 'bool', 'debug', 'start', 'gfx_vk_core.c gfx_vk_present.c', '1 = ask for a second queue for present (the driver has only one)'),
+           ('DM_VK_PRESENT_NOLOCK', 'bool', 'debug', 'start', 'gfx_vk_present.c', '1 = release the queue lock before vkQueuePresentKHR'),
+           ('DM_VK_PRESENT_CATCHUP', 'bool', 'debug', 'start', 'gfx_vk_present.c', '1 = the present thread drops frames when 3 or more wait'),
+           ('DM_VK_COMPOSITE_ALPHA', 'str', 'debug', 'start', 'gfx_vk_present.c', 'swapchain composite alpha: opaque or inherit'),
+           ('DM_VK_ACQUIRE_MS', 'int', 'debug', 'start', 'gfx_vk_present.c', 'vkAcquireNextImageKHR timeout in ms'),
+          ]
+          s = open(tsv, encoding='utf-8').read()   # le o registro
+          if not s.endswith('\n'): s += '\n'
+          add = ''
+          for name, typ, scope, when, rd, doc in rows:
+              if ('\n' + name + '\t') not in ('\n' + s):   # so adiciona quem ainda nao existe
+                  add += '\t'.join([name, typ, '', scope, when, rd, doc]) + '\n'
+          open(tsv, 'w', encoding='utf-8').write(s + add)
+          print('patch360 ok')
+          PYEOF24
+          python3 /tmp/native_patch360.py nxnative/dm/android
+          cat > /tmp/native_patch400.py <<'PYEOF25'
+          # native_patch400.py - host 4.0: DM_SXS_VIEW=720|1080|900|540 separa o tamanho da "view" (onde o jogo desenha a interface: HUD, menus, loading)
+          # do tamanho da cena 3D. A cena continua no tamanho escolhido no launcher (ex.: 640x360); so a view sobe. Sem a variavel, tudo igual a antes.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android (a pasta host fica ao lado)
+
+          def sub(path, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              s = open(path, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (path, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          L = os.path.normpath(os.path.join(d, '..', 'host', 'loader.c'))   # loader.c
+          T = os.path.normpath(os.path.join(d, '..', 'settings.tsv'))       # registro das opcoes
+
+          # 1) as 6 instrucoes da view usam o tamanho da view (vw x vh); as 4 da cena continuam com width x height
+          sub(L,
+              '    uint32_t want[6] = {0}; sxsg_render_instructions(sonic, width, height, want);\n',
+              '    // host 4.0: DM_SXS_VIEW=<altura> (720, 900, 1080 ...) sobe so a view (interface); a cena 3D fica em width x height\n'
+              '    int vw = width, vh = height;\n'
+              '    if (shadow) { const char *ev = getenv("DM_SXS_VIEW"); int wh = ev ? atoi(ev) : 0;\n'
+              '        if (wh > 0) for (unsigned r = 0; r < sizeof sxsg_render_heights / sizeof sxsg_render_heights[0]; r++)\n'
+              '            if (sxsg_render_heights[r] == wh && wh >= height) { vw = sxsg_render_widths[r]; vh = sxsg_render_heights[r]; }\n'
+              '        LOG("[render] 4.0: view (interface) %dx%d, cena 3D %dx%d%s", vw, vh, width, height, (vw == width && vh == height) ? " (DM_SXS_VIEW nao usado)" : " (DM_SXS_VIEW)"); }\n'
+              '    uint32_t want[6] = {0}; sxsg_render_instructions(sonic, vw, vh, want);\n')
+
+          # 2) o pool de GPU do jogo cresce tambem quando a view passa de 720p (e so em aparelhos com mais de 6,5 GB)
+          sub(L,
+              '        int expand_pool = (height > 720) && (loader_sys_ram_mb() > 6656ull);\n',
+              '        int expand_pool = (height > 720 || vh > 720) && (loader_sys_ram_mb() > 6656ull);\n')
+
+          # 3) registro da opcao
+          s = open(T, encoding='utf-8').read()
+          if not s.endswith('\n'): s += '\n'
+          if '\nDM_SXS_VIEW\t' not in '\n' + s:
+              s += 'DM_SXS_VIEW\tint\t\tdebug\tstart\tloader.c\tShadow only: height of the view the game draws its interface in (540, 720, 900, 1080); the 3D scene keeps the launcher size. Unset = same as the scene\n'
+          open(T, 'w', encoding='utf-8').write(s)
+          print('patch400 ok')
+          PYEOF25
+          python3 /tmp/native_patch400.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
