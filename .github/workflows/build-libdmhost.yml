@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '4.3'
+        default: '4.4'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2082,6 +2082,21 @@ jobs:
           print('patch430 ok')
           PYEOF28
           python3 /tmp/native_patch430.py nxnative/dm/android
+          cat > /tmp/native_patch440.py <<'PYEOF29'
+          # native_patch440.py - host 4.4: o turbo automatico da GPU passa a vir DESLIGADO por padrao (teste do GPU lost).
+          # Nos logs, a perda da GPU veio logo depois de o turbo ligar/desligar sozinho (auto). Agora a GPU usa o controle de clock dela mesmo.
+          # Quem quiser o turbo de volta escreve DM_GPU_TURBO=auto (ou 1) no env.txt.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+          F = os.path.join(d, 'front_android.c')   # arquivo que escolhe os valores padrao
+          s = open(F, encoding='utf-8').read()   # le o arquivo
+          old = 'setenv("DM_GPU_TURBO", mid_adreno ? "auto" : "0", 0);'   # linha original (so liga o auto em Adreno de faixa media)
+          new = 'setenv("DM_GPU_TURBO", "0", 0);   (void)mid_adreno;   // host 4.4: turbo desligado por padrao; env.txt ainda pode pedir auto/1'   # linha nova
+          assert s.count(old) == 1, s.count(old)   # confere que acha so uma vez
+          open(F, 'w', encoding='utf-8').write(s.replace(old, new))   # grava
+          print('patch440 ok')
+          PYEOF29
+          python3 /tmp/native_patch440.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
