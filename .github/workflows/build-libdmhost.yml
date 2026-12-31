@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '4.2'
+        default: '4.3'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2035,6 +2035,53 @@ jobs:
           print('patch420 ok')
           PYEOF27
           python3 /tmp/native_patch420.py nxnative/dm/android
+          cat > /tmp/native_patch430.py <<'PYEOF28'
+          # native_patch430.py - host 4.3: diagnostico + resolve ampliado para a janela (DM_SXS_UI). Teste 4.2: a cena e o HUD de fase foram ampliados (x3),
+          # mas o menu de pausa e as cutscenes ficaram no canto 640x360. Aqui: (1) log dos desenhos/cópias/resolves para a janela que NAO foram ampliados;
+          # (2) um "resolve" (MSAA) para a janela agora e ampliado: resolve numa imagem temporaria e blit linear para a janela.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(path, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              s = open(path, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (path, s.count(old), old[:70])   # confere o numero de ocorrencias
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          DR = os.path.join(d, 'gfx_vk_exec_draws.inc')
+          PA = os.path.join(d, 'gfx_vk_exec_passes.inc')
+          CO = os.path.join(d, 'gfx_vk_exec_copies.inc')
+
+          # 1) viewport nao ampliado: registra (ate 12 vezes)
+          sub(DR, '            x *= kk; y *= kk; w *= kk; h *= kk; } }\n',
+              '            x *= kk; y *= kk; w *= kk; h *= kk; }\n'
+              '            else if (kk > 0 && sxs_is_win(S.pass_w, S.pass_h)) { static int nsaid; if (nsaid < 12) { nsaid++; VKLOG("[diag43] viewport da janela NAO ampliado: %.0f,%.0f %.0fx%.0f (pass %ux%u)", x, y, w, h, S.pass_w, S.pass_h); } } }\n')
+
+          # 2) scissor nao ampliado: registra
+          sub(PA, '            sx = (int64_t)((float)sx * kk); sy = (int64_t)((float)sy * kk); sx1 = (int64_t)((float)sx1 * kk + 0.5f); sy1 = (int64_t)((float)sy1 * kk + 0.5f); } }\n',
+              '            sx = (int64_t)((float)sx * kk); sy = (int64_t)((float)sy * kk); sx1 = (int64_t)((float)sx1 * kk + 0.5f); sy1 = (int64_t)((float)sy1 * kk + 0.5f); }\n'
+              '            else if (kk > 0 && sxs_is_win(S.pass_w, S.pass_h)) { static int nsaid; if (nsaid < 12) { nsaid++; VKLOG("[diag43] scissor da janela NAO ampliado: %lld,%lld a %lld,%lld (pass %ux%u)", (long long)sx, (long long)sy, (long long)sx1, (long long)sy1, S.pass_w, S.pass_h); } } }\n')
+
+          # 3) copias/resolves para a janela: registra todos; resolve MSAA ampliado em 2 passos
+          sub(CO, '    { float kk = sxs_k(); if (kk > 0 && sxs_is_win(d->w, d->h) && s->w < d->w && s != d && !(k.flags & DM_COPY_RESOLVE)) {',
+              '    { float kk = sxs_k(); if (kk > 0 && sxs_is_win(d->w, d->h)) {   // host 4.3\n'
+              '        static int nc; if (nc < 24) { nc++; VKLOG("[diag43] copia/resolve para a janela: origem %ux%u fmt %d amostras %u regiao %d,%d %dx%d -> destino %d,%d %dx%d fmt %d resolve %d", s->w, s->h, (int)s->fmt, (unsigned)s->samples, k.sr.xoffset, k.sr.yoffset, k.sr.width, k.sr.height, k.dr.xoffset, k.dr.yoffset, k.dr.width, k.dr.height, (int)d->fmt, (k.flags & DM_COPY_RESOLVE) ? 1 : 0); }\n'
+              '        if ((k.flags & DM_COPY_RESOLVE) && s->w < d->w && s != d && s->fmt == d->fmt && s->samples > 1 && d->samples == 1 && s->aspect == VK_IMAGE_ASPECT_COLOR_BIT && k.sr.width > 0 && k.sr.height > 0) {\n'
+              '            VkImage tmp = transfer_image(cb, s->fmt, (uint32_t)k.sr.width, (uint32_t)k.sr.height);\n'
+              '            if (tmp) {\n'
+              '                VkImageResolve rr = {ss, {k.sr.xoffset, k.sr.yoffset, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {(uint32_t)k.sr.width, (uint32_t)k.sr.height, 1}};\n'
+              '                vk_barrier_transfer_before(cb);\n'
+              '                vkCmdResolveImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, tmp, VK_IMAGE_LAYOUT_GENERAL, 1, &rr);\n'
+              '                vk_barrier_transfer_after(cb); vk_barrier_transfer_before(cb);\n'
+              '                VkImageBlit bb = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {k.sr.width, k.sr.height, 1}}, ds,\n'
+              '                                  {{(int32_t)(k.dr.xoffset * kk), (int32_t)(k.dr.yoffset * kk), 0}, {(int32_t)((k.dr.xoffset + k.dr.width) * kk + 0.5f), (int32_t)((k.dr.yoffset + k.dr.height) * kk + 0.5f), 1}}};\n'
+              '                vkCmdBlitImage(cb, tmp, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bb, VK_FILTER_LINEAR);\n'
+              '                vk_barrier_transfer_after(cb); return;\n'
+              '            }\n'
+              '        } } }\n'
+              '    { float kk = sxs_k(); if (kk > 0 && sxs_is_win(d->w, d->h) && s->w < d->w && s != d && !(k.flags & DM_COPY_RESOLVE)) {')
+          print('patch430 ok')
+          PYEOF28
+          python3 /tmp/native_patch430.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
