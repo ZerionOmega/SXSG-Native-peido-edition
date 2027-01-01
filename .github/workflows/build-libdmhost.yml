@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '4.5'
+        default: '4.6'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2208,6 +2208,47 @@ jobs:
           print('patch450 ok')
           PYEOF30
           python3 /tmp/native_patch450.py nxnative/dm/android
+          cat > /tmp/native_patch460.py <<'PYEOF31'
+          # native_patch460.py - host 4.6: so diagnostico (nao muda o desenho). Descobre qual imagem o desenho da janela le e quais passes escrevem nela.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(path, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              s = open(path, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (path, s.count(old), old[:80])   # confere as ocorrencias
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          ST = os.path.join(d, 'gfx_vk_exec_state.inc')
+          DE = os.path.join(d, 'gfx_vk_exec_descriptors.inc')
+          PA = os.path.join(d, 'gfx_vk_exec_passes.inc')
+
+          # 1) limite de linhas unicas sobe de 160 para 400
+          sub(ST, 'static uint64_t g_sxs_seen[160];', 'static uint64_t g_sxs_seen[400];')
+          sub(ST, '    if (g_sxs_nseen >= 160) return 0;   // limite de linhas\n', '    if (g_sxs_nseen >= 400) return 0;   // limite de linhas (host 4.6: 400)\n')
+
+          # 2) todo passe novo (qualquer alvo): imagem, tamanho da imagem, tamanho do passe, loadOp, quantos alvos
+          sub(PA, '    S.pass_open = 2; S.pass_w = w; S.pass_h = h; S.samples = samples; S.ncol = ncol; S.bound_pipe = VK_NULL_HANDLE;\n',
+              '    { vkimg_t *i0 = P_att[0].im; int32_t sg[] = {6, (int32_t)((uintptr_t)i0 >> 4), (int32_t)w, (int32_t)h, (int32_t)ncol, (int32_t)P_ca[0].loadOp, i0 ? (int32_t)i0->w : 0, i0 ? (int32_t)i0->h : 0};   // host 4.6\n'
+              '        if (sxs_new(sg, 8)) VKLOG("[diag46] #%d t=%.1f passe novo: imagem %p (%ux%u) passe %ux%u, %d alvos, loadOp %d%s", g_sxs_evt, sxs_secs(), (void *)i0, i0 ? i0->w : 0u, i0 ? i0->h : 0u, (unsigned)w, (unsigned)h, (int)ncol, (int)P_ca[0].loadOp, sxs_is_win(w, h) ? " [JANELA]" : ""); }\n'
+              '    S.pass_open = 2; S.pass_w = w; S.pass_h = h; S.samples = samples; S.ncol = ncol; S.bound_pipe = VK_NULL_HANDLE;\n')
+
+          # 3) ajudante: texturas lidas por desenhos que vao para a janela
+          sub(DE, 'static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImageInfo *ii, int storage, vkimg_t **im_out, int *pkind_out) {   // the view\'s view_num\n',
+              'static void sxs_log_tex(int st, const dmsv_bind *b, int tid, const vkimg_t *im) {   // host 4.6: imagem lida por um desenho na janela\n'
+              '    if (sxs_k() <= 0 || st != 1 || !S.pass_open || !sxs_is_win(S.pass_w, S.pass_h) || !im) return;\n'
+              '    uint64_t kf = S.sh[1] ? S.sh[1]->key : 0;\n'
+              '    int32_t sg[] = {7, (int32_t)b->binding, (int32_t)((uintptr_t)im >> 4), (int32_t)im->w, (int32_t)im->h, (int32_t)(kf >> 32), (int32_t)kf};\n'
+              '    if (sxs_new(sg, 7)) VKLOG("[diag46] #%d t=%.1f desenho na janela (fs %016llx) le binding %d: textura id %d imagem %p %ux%u fmt %d gpu_w %d", g_sxs_evt, sxs_secs(), (unsigned long long)kf, (int)b->binding, tid, (const void *)im, im->w, im->h, (int)im->fmt, im->gpu_w);\n'
+              '}\n'
+              'static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImageInfo *ii, int storage, vkimg_t **im_out, int *pkind_out) {   // the view\'s view_num\n')
+          # caminho rapido (cache): logo antes do retorno
+          sub(DE, '        if (im_out) *im_out = im;\n        if (pkind_out) *pkind_out = g_tvc[ck].persist;\n',
+              '        if (im_out) *im_out = im;\n        if (!storage) sxs_log_tex(st, b, tid, im);   // host 4.6\n        if (pkind_out) *pkind_out = g_tvc[ck].persist;\n')
+          # caminho novo: depois de resolver a imagem
+          sub(DE, '        if (logfs) nlogfs++;\n', '        if (logfs) nlogfs++;\n        if (!storage) sxs_log_tex(st, b, tid, im);   // host 4.6\n')
+          print('patch460 ok')
+          PYEOF31
+          python3 /tmp/native_patch460.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
