@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '4.4'
+        default: '4.5'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2097,6 +2097,117 @@ jobs:
           print('patch440 ok')
           PYEOF29
           python3 /tmp/native_patch440.py nxnative/dm/android
+          cat > /tmp/native_patch450.py <<'PYEOF30'
+          # native_patch450.py - host 4.5: diagnosticos novos (sem mudar o desenho do jogo).
+          # (1) registra cada situacao DIFERENTE de desenho/limpeza/copia/passe/apresentacao que toca a janela (DM_SXS_VIEW), sem limite por tipo
+          #     (ate 160 ao todo), para achar o que o menu de pausa e as cutscenes fazem; (2) a cada ~3 s registra o clock real da GPU e da CPU.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+
+          def sub(path, old, new, count=1):   # troca um texto que precisa aparecer exatamente 'count' vezes
+              s = open(path, encoding='utf-8').read()   # le o arquivo
+              assert s.count(old) == count, (path, s.count(old), old[:80])   # confere o numero de ocorrencias
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))   # grava trocado
+
+          ST = os.path.join(d, 'gfx_vk_exec_state.inc')
+          DR = os.path.join(d, 'gfx_vk_exec_draws.inc')
+          PA = os.path.join(d, 'gfx_vk_exec_passes.inc')
+          CO = os.path.join(d, 'gfx_vk_exec_copies.inc')
+          PR = os.path.join(d, 'gfx_vk_present.c')
+          PF = os.path.join(d, 'perf_android.c')
+
+          # 0) ajudante: guarda o "carimbo" de cada situacao ja vista; so as novas viram linha no log
+          sub(ST, 'static int sxs_is_win(uint32_t w, uint32_t h) { return sxs_k() > 0 && w == g_sxs_vw && h == g_sxs_vh; }\n',
+              'static int sxs_is_win(uint32_t w, uint32_t h) { return sxs_k() > 0 && w == g_sxs_vw && h == g_sxs_vh; }\n'
+              '// host 4.5: g_sxs_seen guarda o carimbo (hash) de cada situacao ja registrada; sxs_new() diz se esta e nova (ate 160 no total)\n'
+              'static int g_sxs_nseen, g_sxs_evt; static uint64_t g_sxs_seen[160];\n'
+              'static int sxs_new(const int32_t *v, int n) {\n'
+              '    uint64_t h = 1469598103934665603ull;   // FNV-1a sobre os numeros da situacao\n'
+              '    for (int i = 0; i < n; i++) { h ^= (uint32_t)v[i]; h *= 1099511628211ull; }\n'
+              '    for (int i = 0; i < g_sxs_nseen; i++) if (g_sxs_seen[i] == h) return 0;   // ja vista\n'
+              '    if (g_sxs_nseen >= 160) return 0;   // limite de linhas\n'
+              '    g_sxs_seen[g_sxs_nseen++] = h; g_sxs_evt++; return 1;\n'
+              '}\n'
+              'static double sxs_secs(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec + ts.tv_nsec / 1e9; }\n')
+
+          # 1) desenhos na janela: viewport de entrada, viewport/scissor finais, shaders
+          sub(DR, '        float x = S.vp[0][0], y = S.vp[0][1], w = S.vp[0][2], h = S.vp[0][3];\n        { float kk = sxs_k();',
+              '        float x = S.vp[0][0], y = S.vp[0][1], w = S.vp[0][2], h = S.vp[0][3];\n'
+              '        float vin[4] = {x, y, w, h};   // host 4.5: o viewport como o jogo pediu (antes de ampliar)\n'
+              '        { float kk = sxs_k();')
+          sub(DR, '        VkRect2D sc = scissor_rect(); if (!BC_SAME(sc, sc)) { vkCmdSetScissor(cb, 0, 1, &sc); g_bc.sc = sc; }\n',
+              '        VkRect2D sc = scissor_rect(); if (!BC_SAME(sc, sc)) { vkCmdSetScissor(cb, 0, 1, &sc); g_bc.sc = sc; }\n'
+              '        if (sxs_k() > 0 && sxs_is_win(S.pass_w, S.pass_h)) {   // host 4.5\n'
+              '            uint64_t kv = S.sh[0] ? S.sh[0]->key : 0, kf = S.sh[1] ? S.sh[1]->key : 0;\n'
+              '            int32_t sg[] = {1, (int32_t)vin[0], (int32_t)vin[1], (int32_t)vin[2], (int32_t)vin[3], (int32_t)vp.x, (int32_t)vp.y, (int32_t)vp.width, (int32_t)vp.height,\n'
+              '                            sc.offset.x, sc.offset.y, (int32_t)sc.extent.width, (int32_t)sc.extent.height, (int32_t)(kv >> 32), (int32_t)kv, (int32_t)(kf >> 32), (int32_t)kf};\n'
+              '            if (sxs_new(sg, 17)) VKLOG("[diag45] #%d t=%.1f desenho na janela: viewport do jogo %.0f,%.0f %.0fx%.0f -> usado %.0f,%.0f %.0fx%.0f; scissor %d,%d %ux%u; vs %016llx fs %016llx",\n'
+              '                g_sxs_evt, sxs_secs(), vin[0], vin[1], vin[2], vin[3], vp.x, vp.y, vp.width, vp.height, sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height, (unsigned long long)kv, (unsigned long long)kf); }\n')
+
+          # 2) inicio de passe na janela
+          sub(PA, '    S.pass_open = 2; S.pass_w = w; S.pass_h = h; S.samples = samples; S.ncol = ncol; S.bound_pipe = VK_NULL_HANDLE;\n',
+              '    if (sxs_k() > 0 && sxs_is_win(w, h)) { int32_t sg[] = {5, (int32_t)ncol, (int32_t)P_ca[0].loadOp, (int32_t)samples};   // host 4.5\n'
+              '        if (sxs_new(sg, 4)) VKLOG("[diag45] #%d t=%.1f passe novo na janela %ux%u: %d alvos, loadOp %d, amostras %d", g_sxs_evt, sxs_secs(), (unsigned)w, (unsigned)h, (int)ncol, (int)P_ca[0].loadOp, (int)samples); }\n'
+              '    S.pass_open = 2; S.pass_w = w; S.pass_h = h; S.samples = samples; S.ncol = ncol; S.bound_pipe = VK_NULL_HANDLE;\n')
+
+          # 3) limpeza de cor dentro de um passe da janela
+          sub(PA, '    if (S.pass_open == 2 && (c->mask & 0xf) == 0xf && pass_whole(r.rect)) {   // the whole attachment before any draw: its load op\n',
+              '    if (sxs_k() > 0 && sxs_is_win(S.pass_w, S.pass_h)) { int32_t sg[] = {4, r.rect.offset.x, r.rect.offset.y, (int32_t)r.rect.extent.width, (int32_t)r.rect.extent.height, (int32_t)c->mask, S.pass_open};   // host 4.5\n'
+              '        if (sxs_new(sg, 7)) VKLOG("[diag45] #%d t=%.1f limpeza de cor na janela: %ux%u em %d,%d mascara %#x (passe %s)", g_sxs_evt, sxs_secs(), r.rect.extent.width, r.rect.extent.height, r.rect.offset.x, r.rect.offset.y, (unsigned)c->mask, S.pass_open == 2 ? "antes do 1o desenho" : "em andamento"); }\n'
+              '    if (S.pass_open == 2 && (c->mask & 0xf) == 0xf && pass_whole(r.rect)) {   // the whole attachment before any draw: its load op\n')
+
+          # 4) limpeza de textura (ClearTexture) que atinge a janela
+          sub(CO, '    vkimg_t *im = vk_tex(c->tex); if (!im) return;\n    VkCommandBuffer cb = vk_cmd(); vk_tex_prepare(cb, im); vk_barrier_transfer_before(cb); im->gpu_w = 1;\n    VkImageSubresourceLayers l = sub_of(im, &c->view, c->has_view, c->r.zoffset);',
+              '    vkimg_t *im = vk_tex(c->tex); if (!im) return;\n'
+              '    if (sxs_k() > 0 && sxs_is_win(im->w, im->h)) { int32_t sg[] = {3, c->r.xoffset, c->r.yoffset, c->r.width, c->r.height};   // host 4.5\n'
+              '        if (sxs_new(sg, 5)) VKLOG("[diag45] #%d t=%.1f ClearTexture na janela: regiao %d,%d %dx%d (a janela inteira e limpa)", g_sxs_evt, sxs_secs(), c->r.xoffset, c->r.yoffset, c->r.width, c->r.height); }\n'
+              '    VkCommandBuffer cb = vk_cmd(); vk_tex_prepare(cb, im); vk_barrier_transfer_before(cb); im->gpu_w = 1;\n    VkImageSubresourceLayers l = sub_of(im, &c->view, c->has_view, c->r.zoffset);')
+
+          # 5) copias/resolves para a janela: cada combinacao nova
+          sub(CO, '    { float kk = sxs_k(); if (kk > 0 && sxs_is_win(d->w, d->h)) {   // host 4.3\n',
+              '    if (sxs_k() > 0 && sxs_is_win(d->w, d->h)) { int32_t sg[] = {2, (int32_t)s->w, (int32_t)s->h, (int32_t)s->fmt, (int32_t)s->samples, k.sr.xoffset, k.sr.yoffset, k.sr.width, k.sr.height,   // host 4.5\n'
+              '                                                      k.dr.xoffset, k.dr.yoffset, k.dr.width, k.dr.height, (int32_t)(k.flags & 3)};\n'
+              '        if (sxs_new(sg, 14)) VKLOG("[diag45] #%d t=%.1f copia para a janela: origem %ux%u fmt %d amostras %u regiao %d,%d %dx%d -> destino %d,%d %dx%d flags %d", g_sxs_evt, sxs_secs(),\n'
+              '            s->w, s->h, (int)s->fmt, (unsigned)s->samples, k.sr.xoffset, k.sr.yoffset, k.sr.width, k.sr.height, k.dr.xoffset, k.dr.yoffset, k.dr.width, k.dr.height, (int)k.flags); }\n'
+              '    { float kk = sxs_k(); if (kk > 0 && sxs_is_win(d->w, d->h)) {   // host 4.3\n')
+
+          # 6) apresentacao: imagem e recorte que vao para a tela (so as combinacoes novas)
+          sub(PR, '    return present_enqueue(im, crop, n, period);\n',
+              '    { static uint64_t seen[24]; static int nseen; if (im) {   // host 4.5: cada combinacao nova de imagem + recorte\n'
+              '        uint64_t h = ((uint64_t)im->w << 40) ^ ((uint64_t)im->h << 24) ^ (uint64_t)(crop ? (crop[0] * 31 + crop[1] * 17 + crop[2] * 7 + crop[3]) : -1) * 1099511628211ull;\n'
+              '        int hit = 0; for (int i = 0; i < nseen; i++) if (seen[i] == h) hit = 1;\n'
+              '        if (!hit && nseen < 24) { seen[nseen++] = h; VKLOG("[diag45] apresentacao #%llu: imagem %ux%u, recorte %d,%d %dx%d", (unsigned long long)n, im->w, im->h, crop ? crop[0] : -1, crop ? crop[1] : -1, crop ? crop[2] : -1, crop ? crop[3] : -1); } } }\n'
+              '    return present_enqueue(im, crop, n, period);\n')
+
+          # 7) clock real da GPU e da CPU, a cada ~3 s (90 apresentacoes), com o tempo medio de GPU do quadro
+          sub(PF, 'static void hint_init(int64_t target) {\n',
+              '// host 4.5: o clock real. Le arquivos do kgsl e da CPU (muitos aparelhos nao deixam um app ler; o que falhar aparece como n/d). Serve para separar\n'
+              '// "a GPU baixou o clock" (tempo por quadro sobe com a mesma carga) de "o jogo ficou mais pesado" (clock igual, tempo sobe)\n'
+              'static void clk_read(const char *path, char *out, size_t n) {\n'
+              '    out[0] = 0; FILE *f = fopen(path, "r"); if (!f) { snprintf(out, n, "n/d"); return; }\n'
+              '    if (!fgets(out, (int)n, f)) snprintf(out, n, "vazio"); fclose(f);\n'
+              '    size_t l = strlen(out); while (l && (out[l - 1] == 10 || out[l - 1] == 13 || out[l - 1] == 32)) out[--l] = 0;\n'
+              '}\n'
+              'static void clk_diag(void) {\n'
+              '    char a[64], b[64], c[64], e[64], g[64], h0[64], h4[64], h7[64], m[64];\n'
+              '    clk_read("/sys/class/kgsl/kgsl-3d0/gpuclk", a, sizeof a);\n'
+              '    clk_read("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", b, sizeof b);\n'
+              '    clk_read("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", c, sizeof c);\n'
+              '    clk_read("/sys/class/kgsl/kgsl-3d0/thermal_pwrlevel", e, sizeof e);\n'
+              '    clk_read("/sys/class/kgsl/kgsl-3d0/devfreq/governor", g, sizeof g);\n'
+              '    clk_read("/sys/class/kgsl/kgsl-3d0/max_gpuclk", m, sizeof m);\n'
+              '    clk_read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", h0, sizeof h0);\n'
+              '    clk_read("/sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq", h4, sizeof h4);\n'
+              '    clk_read("/sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq", h7, sizeof h7);\n'
+              '    LOG("[clk] GPU gpuclk=%s cur_freq=%s max=%s ocupada=%s nivel_termico=%s governor=%s | CPU0=%s CPU4=%s CPU7=%s | GPU medio %.1f ms, SoC %d C",\n'
+              '        a, b, m, c, e, g, h0, h4, h7, g_gpu_mean / 1e6, g_soc_c);\n'
+              '}\n'
+              'static void hint_init(int64_t target) {\n')
+          sub(PF, '    { static unsigned n; if (++n % 30 == 0) gpu_turbo(); }\n',
+              '    { static unsigned n; if (++n % 30 == 0) gpu_turbo(); if (n % 90 == 0) clk_diag(); }   // host 4.5: clk_diag a cada 90 apresentacoes\n')
+          print('patch450 ok')
+          PYEOF30
+          python3 /tmp/native_patch450.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
