@@ -1,37 +1,43 @@
-# SXSG-Native
+# SXSG-Native (fork)
 
-Native arm64 Android port of **Sonic X Shadow Generations** (`01005EA01C0FC000`), running both **Shadow Generations** and **Sonic Generations** via a Horizon OS HLE runtime and NVN-to-Vulkan backend built on [nx2android](https://github.com/shirai91/nx2android) and [nxnative](https://github.com/seedds/nxnative).
+Fork of **[SFEZSergey/SXSG-Native](https://github.com/SFEZSergey/SXSG-Native)**: a native arm64 Android port of **Sonic X Shadow Generations** (`01005EA01C0FC000`), running both **Shadow Generations** and **Sonic Generations** through a Horizon OS HLE runtime and an NVN-to-Vulkan backend built on [nx2android](https://github.com/shirai91/nx2android) and [nxnative](https://github.com/seedds/nxnative).
 
-> **Bring your own legally dumped v0 (`1.00`) `.nsp` or `.xci` and `prod.keys`.**  
+> **Bring your own legally dumped v0 (`1.00`) `.nsp` or `.xci` and `prod.keys`.**
 > This repository contains no copyrighted game assets, ROMs/NSPs/XCIs, keys, shaders, or APKs.
+> Never upload your extracted game folder to a public repository.
+
+## What this fork adds
+
+- **Native mode:** use an already extracted game folder (RomFS and add-on contents) in place, without copying it again. The idea comes from [BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid), adapted here for this port.
+- **Sharp HUD:** the HUD and menus are not affected by the game's resolution and are drawn at the window size. The idea comes from [BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid), adapted here for this port.
 
 ## Requirements
 
 - **OS:** Android 10+ (`arm64-v8a`)
-- **RAM:** 4+ GB (automatic `540p` / `Low` survival tier on 4 GB; 6–8+ GB recommended)
-- **GPU:** Vulkan 1.1+ — Adreno (bundled Mesa Turnip + custom driver import), ARM Mali (experimental), Samsung Xclipse (experimental)
-- **Storage:** **15+ GB** free internal or SD card storage after unpacking (**~20 GB** free recommended during first-run extraction)
+- **RAM:** 4+ GB (automatic `Low` survival tier on 4 GB; 6–8+ GB recommended)
+- **GPU:** Vulkan 1.1+ (Adreno, ARM Mali and Samsung Xclipse, as in upstream)
+- **Storage:** **15+ GB** free after unpacking (**~20 GB** recommended during first-run extraction)
 
-## Key Features
+## Upstream features
 
-- **Full Dual-Game Support:** Both **Shadow Generations** and **Sonic Generations** (`30` / `60` / `120 FPS`, `360p`–`1080p`, `0.50x`–`1.00x` 3D scale, `Low` / `Medium` / `High` presets, FSR 1.0).
-- **LSFG Frame Generation (`2x` / `3x`):** Import `Lossless.dll` from the in-game **Game** tab for smoothed 60/90/120 Hz output.
-- **Update & DLC Installer:** Install `.nsp`/`.xci` updates (BKTR RomFS delta) and `.nsp` DLCs either during first-run setup or from the in-game **Game** tab.
-- **Nintendo / Xbox / PlayStation Layouts:** Official in-game button prompts and matching virtual gamepad themes for all 3 layouts, plus **automatic detection** of physical controllers (Sony, Nintendo, Xbox) with automatic virtual gamepad hiding.
-- **Auto Optimization:** Automatic first-run graphics/resolution tiering for 4 GB RAM, older Adreno, Mali, and Xclipse devices, plus Mali UBO shader fixes and chunked memory stability tuning.
-- **SD Card & Save Manager:** Choose internal or SD card storage with free-space display, plus Save Export / Import.
+- **Dual-game support:** Shadow Generations and Sonic Generations (`30` / `60` / `120 FPS`, `360p`–`1080p`, `0.50x`–`1.00x` 3D scale, `Low` / `Medium` / `High` presets, FSR 1.0).
+- **LSFG frame generation (`2x` / `3x`)** with an imported `Lossless.dll`.
+- **Update and DLC installer** for `.nsp` / `.xci` updates and `.nsp` DLCs.
+- **Nintendo / Xbox / PlayStation layouts** with matching virtual gamepad themes and automatic controller detection.
+- **Automatic optimization** tiers for 4 GB RAM, older Adreno, Mali and Xclipse devices.
+- **SD card and save manager** with save export and import.
 
-## Quick Start
+## Quick start
 
-1. Download **`SXSG-Native-v1.2.apk`** from [GitHub Releases](../../releases) and install it.
-2. Launch the app and select your **v0 (`1.00`) `.nsp` or `.xci`** dump and **`prod.keys`** (optionally also select an Update and DLC `.nsp` files, and choose Internal or SD Card storage).
-3. Tap **Unpack**. Once extraction finishes, the game starts automatically.
+1. Install the APK.
+2. Launch the app and select your **v0 (`1.00`) `.nsp` or `.xci`** dump and **`prod.keys`** (optionally also an Update and DLC `.nsp` files), or point it to an already extracted folder.
+3. Tap **Unpack**. When extraction finishes, the game starts automatically.
 
 ## Logs
 
-Runtime logs are saved to `/sdcard/Android/media/org.nx2a.t01005ea01c0fc000/log.txt` (`log.prev.txt` for the previous run).
+Runtime logs are saved to `/sdcard/Android/media/org.nx2a.t01005ea01c0fc000/log.txt` (`log.prev.txt` for the previous run). When reporting a problem, attach the log.
 
-## Verified Target Builds
+## Verified target builds
 
 | Game | Version | Main Build ID |
 |---|---|---|
@@ -40,5 +46,8 @@ Runtime logs are saved to `/sdcard/Android/media/org.nx2a.t01005ea01c0fc000/log.
 
 ## Credits
 
-- [nx2android](https://github.com/shirai91/nx2android) & [nxnative](https://github.com/seedds/nxnative)
-- LSFG Vulkan compute integration (GPL-3.0-or-later) adapted from [BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid) / `lsfg-vk`
+- **[SFEZSergey](https://github.com/SFEZSergey)**, creator of the original [SXSG-Native](https://github.com/SFEZSergey/SXSG-Native), on which this fork is based.
+- **Claude** (Anthropic), which wrote and tested the other patches and the build workflow of this fork.
+- [nx2android](https://github.com/shirai91/nx2android) and [nxnative](https://github.com/seedds/nxnative).
+- **[BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid)**: native mode and the Sharp HUD were built taking inspiration from this project, and the LSFG Vulkan compute integration (GPL-3.0-or-later) was adapted from it together with `lsfg-vk`. Thank you to its authors.
+
