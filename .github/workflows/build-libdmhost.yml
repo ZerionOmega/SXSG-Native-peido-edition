@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '4.7'
+        default: '4.8'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2262,6 +2262,27 @@ jobs:
           print('patch470 ok')
           PYEOF32
           python3 /tmp/native_patch470.py nxnative/dm/android
+          cat > /tmp/native_patch480.py <<'PYEOF33'
+          # native_patch480.py - host 4.8: o passe que desenha na imagem da janela (1920x1080) com profundidade de 640x360 ficava recortado em 640x360 (canto da tela).
+          # Causa (vista no log 4.7, diag46 #24): imagem 1920x1080, passe 640x360. O passe usa o MENOR tamanho entre os anexos; a profundidade da cena tem 640x360.
+          # Correcao: nesse caso o passe usa a janela inteira e fica sem profundidade (menu/legendas/video nao precisam dela); os viewports ja sao ampliados x3 pelo host 4.2.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+          PA = os.path.join(d, 'gfx_vk_exec_passes.inc')   # arquivo dos passes
+          s = open(PA, encoding='utf-8').read()   # le o arquivo
+          old = '    if (!have) {\n        // No target set at all (a target that failed to bind still skips)'   # ponto logo depois do bloco da profundidade
+          assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
+          new = ('    if (sxs_k() > 0 && have && ncol == 1 && ca[0].imageView && P_att[0].im && P_att[0].im != &g_s0_image && sxs_is_win(P_att[0].im->w, P_att[0].im->h)\n'
+                 '        && (w < g_sxs_vw || h < g_sxs_vh)) {   // host 4.8: janela 1920x1080 recortada por outro anexo (profundidade 640x360)\n'
+                 '        static int said48; if (said48++ < 8) VKLOG("[diag48] passe na janela encolhido para %ux%u por outro anexo (profundidade %s): uso a janela inteira %ux%u e tiro a profundidade", w, h, da.imageView ? "sim" : "nao", g_sxs_vw, g_sxs_vh);\n'
+                 '        da = (VkRenderingAttachmentInfo){0}; sa = (VkRenderingAttachmentInfo){0};   // sem profundidade/estencil neste passe\n'
+                 '        S.dfmt = VK_FORMAT_UNDEFINED; S.daspect = 0; P_att[8].im = NULL;   // o resto do host enxerga um passe sem profundidade\n'
+                 '        w = g_sxs_vw; h = g_sxs_vh;   // area de render = janela inteira\n'
+                 '    }\n')
+          open(PA, 'w', encoding='utf-8').write(s.replace(old, new + old))   # grava
+          print('patch480 ok')
+          PYEOF33
+          python3 /tmp/native_patch480.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
