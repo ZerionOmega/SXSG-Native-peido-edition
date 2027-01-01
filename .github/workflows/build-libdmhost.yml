@@ -3,8 +3,8 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: commit or tag to build (v1.3.3 = 9040703, v1.3.4 = official release with its own black texture fix)
-        default: 'v1.3.4'
+        description: commit ou tag a compilar (v1.3.4 = base antiga que funcionava; v1.3.7-1 = mais recente do autor)
+        default: 'v1.3.7-1'
       patch:
         description: apply the zerodet patch (true or false)
         default: 'true'
@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '4.8'
+        default: '5.0'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -126,6 +126,7 @@ jobs:
           a = "static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {"
           b = "            if (need_btnimg) maybe_swap_shadow_btnimg(im, t, lv, ly, slab, blocks);\n"
           c = "            im->pkg_seen = now;\n"
+          if s.count(c) != 1: c = "            if (now > im->pkg_seen) im->pkg_seen = now;\n"   # upstream v1.3.6+ so grava se for maior
           assert s.count(a) == 1, "anchor A"
           assert s.count(b) == 1, "anchor B"
           assert s.count(c) == 1, "anchor C"
@@ -2283,6 +2284,29 @@ jobs:
           print('patch480 ok')
           PYEOF33
           python3 /tmp/native_patch480.py nxnative/dm/android
+          cat > /tmp/native_patch500.py <<'PYEOF34'
+          # native_patch500.py - host 5.0: a interface nitida fica SEMPRE ativa e o fator e calculado sozinho.
+          #  1) DM_SXS_VIEW=1080 vira padrao (front_android.c; o env.txt ainda pode trocar).
+          #  2) DM_SXS_UI (altura da cena 3D) deixa de ser numero fixo: o loader le a altura REAL da cena (a que o launcher escolheu) e usa como padrao.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+          FA = os.path.join(d, 'front_android.c')   # arquivo da frente Android
+          s = open(FA, encoding='utf-8').read()   # le o arquivo
+          old = '        setenv("DM_SXS_FAST_AO", "1", 0);\n'   # linha onde ficam os outros padroes do Shadow
+          assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
+          new = ('        // host 5.0: view 1080p sempre ativa. O 0 no fim deixa o env.txt trocar o valor. DM_SXS_UI nasce da altura real da cena (loader.c).\n'
+                 '        setenv("DM_SXS_VIEW", "1080", 0);\n')
+          open(FA, 'w', encoding='utf-8').write(s.replace(old, old + new))   # grava
+          LD = os.path.join(d, '..', 'host', 'loader.c')   # arquivo do loader
+          s = open(LD, encoding='utf-8').read()   # le o arquivo
+          old = '        LOG("[render] 4.0: view (interface) %dx%d, cena 3D %dx%d%s"'   # log do host 4.0, dentro do bloco do Shadow
+          assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
+          new = ('        if (!getenv("DM_SXS_UI")) { char uib[16]; snprintf(uib, sizeof uib, "%d", height); setenv("DM_SXS_UI", uib, 0);   // host 5.0: fator = view / altura real da cena\n'
+                 '            LOG("[render] 5.0: DM_SXS_UI automatico = %d (altura real da cena 3D)", height); }\n')
+          open(LD, 'w', encoding='utf-8').write(s.replace(old, new + old))   # grava
+          print('patch500 ok')
+          PYEOF34
+          python3 /tmp/native_patch500.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
