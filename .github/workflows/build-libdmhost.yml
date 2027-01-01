@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '4.6'
+        default: '4.7'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2249,6 +2249,19 @@ jobs:
           print('patch460 ok')
           PYEOF31
           python3 /tmp/native_patch460.py nxnative/dm/android
+          cat > /tmp/native_patch470.py <<'PYEOF32'
+          # native_patch470.py - host 4.7: so um marcador no log, para provar que o .so instalado tem o diagnostico 4.6 (descritores + passes).
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+          ST = os.path.join(d, 'gfx_vk_exec_state.inc')   # arquivo onde fica o log [diag42]
+          s = open(ST, encoding='utf-8').read()   # le o arquivo
+          old = '        VKLOG("[diag42] DM_SXS_UI=%d DM_SXS_VIEW=%d: fator'   # inicio da linha de log ja existente
+          assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
+          new = '        VKLOG("[diag47] MARCADOR: este .so tem o diagnostico de texturas e passes (host 4.7)");\n' + old   # marcador antes da linha antiga
+          open(ST, 'w', encoding='utf-8').write(s.replace(old, new))   # grava
+          print('patch470 ok')
+          PYEOF32
+          python3 /tmp/native_patch470.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
