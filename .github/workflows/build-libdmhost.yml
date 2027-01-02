@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '5.1'
+        default: '5.2'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2319,6 +2319,12 @@ jobs:
           assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
           new = '#ifdef __ANDROID__\nenum { WD_TICK_MS = 100, WD_STALL_MS = 2000 };   // host 5.1: 2 s (era 200 ms): engasgo de abertura nao reinicia o stream\n'
           open(HA, 'w', encoding='utf-8').write(s.replace(old, new))   # grava
+          AA = os.path.join(d, 'compat', 'audiotoolbox_aaudio.c')   # arquivo do AAudio
+          s = open(AA, encoding='utf-8').read()   # le o arquivo
+          old = '    if (perf != AAUDIO_PERFORMANCE_MODE_LOW_LATENCY && burst > 0 && cap > 0) {\n'   # bloco novo da v1.3.7 que muda o tamanho do buffer
+          assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
+          new = '    if (getenv("DM_AAUDIO_BT_BUF") && perf != AAUDIO_PERFORMANCE_MODE_LOW_LATENCY && burst > 0 && cap > 0) {   // host 5.2: so liga se pedir (na v1.3.4 nao existia)\n'
+          open(AA, 'w', encoding='utf-8').write(s.replace(old, new))   # grava
           print('patch510 ok')
           PYEOF35
           python3 /tmp/native_patch510.py nxnative/dm/android
