@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '5.2'
+        default: '5.3'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2328,6 +2328,56 @@ jobs:
           print('patch510 ok')
           PYEOF35
           python3 /tmp/native_patch510.py nxnative/dm/android
+          cat > /tmp/native_patch520.py <<'PYEOF36'
+          # native_patch520.py - host 5.3: o frame gen (LSFG) passa a obedecer a resolucao da GAMEPLAY e nao a janela 1080p do Sharp HUD.
+          #  1) lsfg_present.c: a cadeia do LSFG e criada no tamanho da cena 3D (altura = DM_SXS_UI, a mesma que o loader acerta sozinho).
+          #     A imagem da janela e reduzida (blit com filtro linear) para esse tamanho antes do LSFG, e os quadros gerados saem nesse tamanho.
+          #  2) gfx_vk_present.c: o recorte (crop) dos quadros gerados e escalado para o tamanho deles.
+          #  DM_LSFG_SCENE=0 volta ao comportamento antigo (LSFG na janela inteira).
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+          LP = os.path.join(d, 'lsfg', 'lsfg_present.c')   # arquivo do LSFG
+          s = open(LP, encoding='utf-8').read()   # le o arquivo
+          old = '    VkExtent2D e = {game->w, game->h};\n'   # tamanho da cadeia = tamanho da imagem recebida
+          assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
+          new = (old +
+                 '    // host 5.3: o LSFG trabalha no tamanho da cena 3D (DM_SXS_UI = altura), nao na janela 1080p do Sharp HUD\n'
+                 '    uint32_t x_sh = 0; { const char *x_u = getenv("DM_SXS_UI"); if (x_u && *x_u) x_sh = (uint32_t)atoi(x_u); }   // altura da cena\n'
+                 '    int x_scene = env_int("DM_LSFG_SCENE", 1) != 0 && x_sh >= 144 && x_sh < game->h;   // so reduz, nunca aumenta\n'
+                 '    if (x_scene) { e.height = x_sh; e.width = (uint32_t)(((uint64_t)game->w * x_sh / game->h) & ~1u); }   // mesma proporcao, largura par\n'
+                 '    int x_lin = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;   // filtro linear so se o formato aceitar\n')
+          s = s.replace(old, new)   # troca
+          old = ('        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)e.width, (int32_t)e.height, 1}},\n'
+                 '        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)e.width, (int32_t)e.height, 1}}\n'
+                 '    };\n'
+                 '    vkCmdBlitImage(F.cb, game->img, VK_IMAGE_LAYOUT_GENERAL, lsfg_chain_input(F.chain, count), VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);\n')
+          assert s.count(old) == 1, s.count(old)   # bloco do blit: origem = imagem do jogo inteira, destino = tamanho da cadeia
+          new = ('        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)game->w, (int32_t)game->h, 1}},\n'
+                 '        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)e.width, (int32_t)e.height, 1}}\n'
+                 '    };\n'
+                 '    vkCmdBlitImage(F.cb, game->img, VK_IMAGE_LAYOUT_GENERAL, lsfg_chain_input(F.chain, count), VK_IMAGE_LAYOUT_GENERAL, 1, &b, x_scene && x_lin ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);\n')
+          s = s.replace(old, new)   # troca
+          open(LP, 'w', encoding='utf-8').write(s)   # grava
+          PP = os.path.join(d, 'gfx_vk_present.c')   # arquivo da apresentacao
+          s = open(PP, encoding='utf-8').read()   # le o arquivo
+          old = '                        if (fg_gen[g]) present_window(fg_gen[g], e.has_crop ? e.crop : NULL, sub_p, 0);\n'
+          assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
+          new = ('                        if (fg_gen[g]) {   // host 5.3: quadro gerado pode ser menor que a janela: o recorte acompanha o tamanho dele\n'
+                 '                            int gc[4]; const int *cp = NULL;\n'
+                 '                            if (e.has_crop) {\n'
+                 '                                if (e.im->w && e.im->h && (fg_gen[g]->w != e.im->w || fg_gen[g]->h != e.im->h)) {\n'
+                 '                                    gc[0] = (int)((int64_t)e.crop[0] * fg_gen[g]->w / e.im->w); gc[1] = (int)((int64_t)e.crop[1] * fg_gen[g]->h / e.im->h);\n'
+                 '                                    gc[2] = (int)((int64_t)e.crop[2] * fg_gen[g]->w / e.im->w); gc[3] = (int)((int64_t)e.crop[3] * fg_gen[g]->h / e.im->h);\n'
+                 '                                    cp = gc;\n'
+                 '                                } else cp = e.crop;\n'
+                 '                            }\n'
+                 '                            present_window(fg_gen[g], cp, sub_p, 0);\n'
+                 '                        }\n')
+          s = s.replace(old, new)   # troca
+          open(PP, 'w', encoding='utf-8').write(s)   # grava
+          print('patch520 ok')
+          PYEOF36
+          python3 /tmp/native_patch520.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
