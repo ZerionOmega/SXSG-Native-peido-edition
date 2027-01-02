@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '5.3'
+        default: '5.4'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2378,6 +2378,73 @@ jobs:
           print('patch520 ok')
           PYEOF36
           python3 /tmp/native_patch520.py nxnative/dm/android
+          cat > /tmp/native_patch530.py <<'PYEOF37'
+          # native_patch530.py - host 5.3: a linha [clk] do log passa a mostrar a memoria RAM que o jogo esta usando (RSS), para medir o uso em celulares de 4 GB.
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+          PF = os.path.join(d, 'perf_android.c')   # arquivo de desempenho
+          s = open(PF, encoding='utf-8').read()   # le o arquivo
+          old = 'static void clk_diag(void) {\n'   # inicio da funcao que escreve a linha [clk]
+          assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
+          helper = ('// host 5.3: RAM do processo (RSS) em MB, lida de /proc/self/statm (2o numero = paginas residentes)\n'
+                    'static long x_rss_mb(void) {\n'
+                    '    FILE *f = fopen("/proc/self/statm", "r"); long sz = 0, rs = 0;   // tamanho total e paginas residentes\n'
+                    '    if (!f) return -1;\n'
+                    '    if (fscanf(f, "%ld %ld", &sz, &rs) != 2) rs = -1;\n'
+                    '    fclose(f);\n'
+                    '    return rs < 0 ? -1 : rs * (sysconf(_SC_PAGESIZE) / 1024) / 1024;   // paginas -> MB\n'
+                    '}\n')
+          s = s.replace(old, helper + old)   # poe a funcao antes de clk_diag
+          old = 'GPU medio %.1f ms, SoC %d C",'   # fim do texto do LOG
+          assert s.count(old) == 1, s.count(old)
+          s = s.replace(old, 'GPU medio %.1f ms, SoC %d C, RAM %ld MB",')   # novo texto
+          old = 'g_gpu_mean / 1e6, g_soc_c);'   # argumentos do LOG
+          assert s.count(old) == 1, s.count(old)
+          s = s.replace(old, 'g_gpu_mean / 1e6, g_soc_c, x_rss_mb());')   # acrescenta o valor
+          open(PF, 'w', encoding='utf-8').write(s)   # grava
+          print('patch530 ok')
+          PYEOF37
+          python3 /tmp/native_patch530.py nxnative/dm/android
+          cat > /tmp/native_patch540.py <<'PYEOF38'
+          # native_patch540.py - host 5.4: o menu do jogo mostra o NOME dos DLC instalados (antes: "+N Installed").
+          # IDs: ...FD001 Deluxe Edition, ...FD002 Sonic Jam, ...FD003 Modern Sonic, ...FD004 Sonic 3 Movie Pack.
+          # Se os nomes nao couberem no rotulo (32 caracteres), volta ao "+N Installed".
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+          FA = os.path.join(d, 'front_android.c')   # arquivo da frente Android
+          s = open(FA, encoding='utf-8').read()   # le o arquivo
+          old = '    if (c > 0) snprintf(out, (size_t)cap, "+%d Installed", c);\n'   # linha que mostra a contagem
+          assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
+          new = (
+              '    if (c > 0) {   // host 5.4: tenta listar os nomes curtos; se nao couber, mostra a contagem\n'
+              '        static const char *const nm[5] = {"", "Deluxe", "Sonic Jam", "Modern", "Movie"};   // indice = ultimo digito do ID (FD001..FD004)\n'
+              '        char names[96] = ""; int shown = 0;\n'
+              '        const char *root = getenv("DM_ROOT");\n'
+              '        char dirp[640]; snprintf(dirp, sizeof dirp, "%s/aoc", root ? root : "");\n'
+              '        DIR *ad = root && *root ? opendir(dirp) : NULL;\n'
+              '        if (ad) {\n'
+              '            for (int want = 1; want <= 4; want++) {   // sempre na ordem 1..4\n'
+              '                struct dirent *ae; rewinddir(ad);\n'
+              '                while ((ae = readdir(ad))) {\n'
+              '                    size_t L = strlen(ae->d_name);\n'
+              '                    if (!L || ae->d_name[0] == \'.\') continue;\n'
+              '                    if (ae->d_name[L - 1] - \'0\' == want) {   // pasta "3" ou "01005EA01C0FD003": vale o ultimo digito\n'
+              '                        size_t cur = strlen(names);\n'
+              '                        snprintf(names + cur, sizeof names - cur, "%s%s", shown ? ", " : "", nm[want]);\n'
+              '                        shown++; break;\n'
+              '                    }\n'
+              '                }\n'
+              '            }\n'
+              '            closedir(ad);\n'
+              '        }\n'
+              '        if (shown == c && strlen(names) < (size_t)cap) snprintf(out, (size_t)cap, "%s", names);\n'
+              '        else snprintf(out, (size_t)cap, "+%d Installed", c);\n'
+              '    }\n')
+          s = s.replace(old, new)   # troca a linha pelo bloco (o "else Install" de baixo continua valendo)
+          open(FA, 'w', encoding='utf-8').write(s)   # grava
+          print('patch540 ok')
+          PYEOF38
+          python3 /tmp/native_patch540.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
@@ -2957,6 +3024,9 @@ jobs:
                   card.addView(confirmLine("Folder recognized", 20, Color.WHITE, true, 0));
                   card.addView(confirmLine("Version: " + version, 15, Color.WHITE, false, 10));
                   card.addView(confirmLine("DLC: " + joinNames(dlcs), 15, Color.WHITE, false, 4));
+                  if (version.contains("unknown") || version.contains("not found")) {   // host 5.3: aviso quando a versao nao e uma das conhecidas (1.00 / 1.01)
+                      card.addView(confirmLine("Warning: this game version is not one I know (1.00 or 1.01). The game may not start, or some fixes may not apply. You can still proceed.", 14, 0xFFFFD23C, false, 8));
+                  }
                   card.addView(confirmLine("Proceed?", 17, 0xFFFFD23C, true, 14));
 
                   Button yes = makeChoice("Yes, proceed", "Use this folder and start the game.");
