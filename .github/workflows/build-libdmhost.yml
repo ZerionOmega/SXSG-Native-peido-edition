@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '5.0'
+        default: '5.1'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2307,6 +2307,21 @@ jobs:
           print('patch500 ok')
           PYEOF34
           python3 /tmp/native_patch500.py nxnative/dm/android
+          cat > /tmp/native_patch510.py <<'PYEOF35'
+          # native_patch510.py - host 5.1: o vigia do audio nao reinicia mais o AudioUnit por um engasgo curto na abertura.
+          # Motivo: no log do 5.0 o vigia viu 258 ms sem callback logo no inicio (carga de abertura), reiniciou o stream, e dai em diante
+          # 1000 de cada 2000 callbacks ficaram com falta de audio (som estourado). Um stream reiniciado fica assim (o proprio upstream comenta isso).
+          import sys, os   # sys: argumentos; os: caminhos
+          d = sys.argv[1]   # pasta nxnative/dm/android
+          HA = os.path.join(d, '..', 'host', 'hle_audio.c')   # arquivo do audio do host
+          s = open(HA, encoding='utf-8').read()   # le o arquivo
+          old = '#ifdef __ANDROID__\nenum { WD_TICK_MS = 100, WD_STALL_MS = 200 };\n'   # limite de 200 ms so no Android
+          assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
+          new = '#ifdef __ANDROID__\nenum { WD_TICK_MS = 100, WD_STALL_MS = 2000 };   // host 5.1: 2 s (era 200 ms): engasgo de abertura nao reinicia o stream\n'
+          open(HA, 'w', encoding='utf-8').write(s.replace(old, new))   # grava
+          print('patch510 ok')
+          PYEOF35
+          python3 /tmp/native_patch510.py nxnative/dm/android
       - name: Apply ui patch and build classes.dex
         if: inputs.ui == 'true'
         run: |
