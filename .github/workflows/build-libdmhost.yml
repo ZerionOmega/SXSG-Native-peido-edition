@@ -28,7 +28,7 @@ on:
         default: 'true'
       hostver:
         description: host version number (2.2, 2.3, 2.4 ...), goes into VERSION.txt and into the log
-        default: '5.4'
+        default: '5.5'
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -2406,9 +2406,9 @@ jobs:
           PYEOF37
           python3 /tmp/native_patch530.py nxnative/dm/android
           cat > /tmp/native_patch540.py <<'PYEOF38'
-          # native_patch540.py - host 5.4: o menu do jogo mostra o NOME dos DLC instalados (antes: "+N Installed").
-          # IDs: ...FD001 Deluxe Edition, ...FD002 Sonic Jam, ...FD003 Modern Sonic, ...FD004 Sonic 3 Movie Pack.
-          # Se os nomes nao couberem no rotulo (32 caracteres), volta ao "+N Installed".
+          # native_patch540.py - host 5.5: o menu do jogo mostra o NOME COMPLETO dos DLC instalados (antes: "+N Installed").
+          # IDs: ...FD001 Digital Deluxe Edition Content Pack, ...FD002 Sonic Jam Skin, ...FD003 Modern Sonic Legacy Skin, ...FD004 Sonic the Hedgehog 3 Movie Pack.
+          # Os nomes completos nao cabem juntos numa linha, entao o rotulo troca de nome a cada 2 segundos (um nome por vez).
           import sys, os   # sys: argumentos; os: caminhos
           d = sys.argv[1]   # pasta nxnative/dm/android
           FA = os.path.join(d, 'front_android.c')   # arquivo da frente Android
@@ -2416,9 +2416,9 @@ jobs:
           old = '    if (c > 0) snprintf(out, (size_t)cap, "+%d Installed", c);\n'   # linha que mostra a contagem
           assert s.count(old) == 1, s.count(old)   # precisa existir uma vez so
           new = (
-              '    if (c > 0) {   // host 5.4: tenta listar os nomes curtos; se nao couber, mostra a contagem\n'
-              '        static const char *const nm[5] = {"", "Deluxe", "Sonic Jam", "Modern", "Movie"};   // indice = ultimo digito do ID (FD001..FD004)\n'
-              '        char names[96] = ""; int shown = 0;\n'
+              '    if (c > 0) {   // host 5.5: nome completo de um DLC por vez, trocando a cada 2 s; se algo falhar, mostra a contagem\n'
+              '        static const char *const nm[5] = {"", "Digital Deluxe Edition Content Pack", "Sonic Jam Skin", "Modern Sonic Legacy Skin", "Sonic the Hedgehog 3 Movie Pack"};   // indice = ultimo digito do ID (FD001..FD004)\n'
+              '        int have[4], shown = 0;\n'
               '        const char *root = getenv("DM_ROOT");\n'
               '        char dirp[640]; snprintf(dirp, sizeof dirp, "%s/aoc", root ? root : "");\n'
               '        DIR *ad = root && *root ? opendir(dirp) : NULL;\n'
@@ -2428,20 +2428,23 @@ jobs:
               '                while ((ae = readdir(ad))) {\n'
               '                    size_t L = strlen(ae->d_name);\n'
               '                    if (!L || ae->d_name[0] == \'.\') continue;\n'
-              '                    if (ae->d_name[L - 1] - \'0\' == want) {   // pasta "3" ou "01005EA01C0FD003": vale o ultimo digito\n'
-              '                        size_t cur = strlen(names);\n'
-              '                        snprintf(names + cur, sizeof names - cur, "%s%s", shown ? ", " : "", nm[want]);\n'
-              '                        shown++; break;\n'
-              '                    }\n'
+              '                    if (ae->d_name[L - 1] - \'0\' == want) { have[shown++] = want; break; }   // pasta "3" ou "01005EA01C0FD003": vale o ultimo digito\n'
               '                }\n'
               '            }\n'
               '            closedir(ad);\n'
               '        }\n'
-              '        if (shown == c && strlen(names) < (size_t)cap) snprintf(out, (size_t)cap, "%s", names);\n'
+              '        if (shown > 0) snprintf(out, (size_t)cap, "%s", nm[have[(int)((long)time(NULL) / 2 % shown)]]);   // um nome por vez\n'
               '        else snprintf(out, (size_t)cap, "+%d Installed", c);\n'
               '    }\n')
           s = s.replace(old, new)   # troca a linha pelo bloco (o "else Install" de baixo continua valendo)
+          if '#include <time.h>' not in s:   # garante o time()
+              s = s.replace('#include <dirent.h>\n', '#include <dirent.h>\n#include <time.h>\n', 1)
           open(FA, 'w', encoding='utf-8').write(s)   # grava
+          PP = os.path.join(d, 'gfx_vk_present.c')   # o rotulo do menu tinha so 32 caracteres: o nome mais longo tem 35
+          s = open(PP, encoding='utf-8').read()
+          old = 'char v[32]; dm_menu_dlc_label(v, (int)sizeof v);'
+          assert s.count(old) == 1, s.count(old)
+          open(PP, 'w', encoding='utf-8').write(s.replace(old, 'char v[64]; dm_menu_dlc_label(v, (int)sizeof v);'))
           print('patch540 ok')
           PYEOF38
           python3 /tmp/native_patch540.py nxnative/dm/android
