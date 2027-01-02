@@ -49,5 +49,5 @@ Runtime logs are saved to `/sdcard/Android/media/org.nx2a.t01005ea01c0fc000/log.
 - **[SFEZSergey](https://github.com/SFEZSergey)**, creator of the original [SXSG-Native](https://github.com/SFEZSergey/SXSG-Native), on which this fork is based.
 - **Claude** (Anthropic), which wrote and tested the other patches and the build workflow of this fork.
 - [nx2android](https://github.com/shirai91/nx2android) and [nxnative](https://github.com/seedds/nxnative).
-- **[BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid)**: native mode and the Sharp HUD were built taking inspiration from this project, and the LSFG Vulkan compute integration (GPL-3.0-or-later) was adapted from it together with `lsfg-vk`. Thank you to its authors.
+- **[mamcjr](https://github.com/mamcjr)**, creator of **[BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid)**: native mode and the Sharp HUD were built taking inspiration from this project, and the LSFG Vulkan compute integration (GPL-3.0-or-later) was adapted from it together with `lsfg-vk`. Thank you to mamcjr and to the authors of the projects it builds on.
 
